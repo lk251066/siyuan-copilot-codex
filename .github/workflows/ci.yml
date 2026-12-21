@@ -19,8 +19,4 @@ jobs:
       - run: npm test
       - run: npm run build
       - name: Check packaged manifest
-        shell: bash
-        run: |
-          unzip -tq package.zip
-          unzip -p package.zip plugin.json | cmp - plugin.json
-          test -s dist/index.js
+        run: python scripts/check_package.py
