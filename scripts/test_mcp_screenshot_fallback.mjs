@@ -158,20 +158,21 @@ async function main() {
         const port = await listen(server);
         const apiUrl = `http://127.0.0.1:${port}`;
 
-        // Windows cannot spawn a shebang script as an executable. Only adapt
-        // the fixture command, keeping the actual MCP process and upload path.
-        const args = ['mcp/siyuan-mcp/index.cjs'];
-        if (process.platform === 'win32') {
-            const preload = path.join(tempRoot, 'launch-fixture.cjs');
-            writeFileSync(preload, `
+        // A public screenshot service can return a placeholder even for .invalid.
+        // Fail HTTPS deterministically and keep the loopback HTTP upload real.
+        const preload = path.join(tempRoot, 'offline-fixture.cjs');
+        writeFileSync(preload, `
+            require('node:https').request = () => { throw new Error('offline screenshot fixture'); };
+            if (process.platform === 'win32') {
+                // Windows cannot launch a shebang script directly.
                 const cp = require('node:child_process');
                 const spawn = cp.spawnSync;
                 cp.spawnSync = (cmd, args, options) => cmd === process.env.SIYUAN_MCP_CHROME_BIN
                     ? spawn(process.execPath, [cmd, ...args], options)
                     : spawn(cmd, args, options);
-            `);
-            args.unshift('--require', preload);
-        }
+            }
+        `);
+        const args = ['--require', preload, 'mcp/siyuan-mcp/index.cjs'];
         child = spawn(process.execPath, args, {
             cwd: process.cwd(),
             env: {
@@ -228,6 +229,7 @@ async function main() {
         assert.equal(String(payload?.asset?.assetPath || ''), fakeAssetPath, 'assetPath mismatch');
         assert.equal(String(payload?.asset?.captureProviderUrl || '').includes('local'), true);
         assert.equal(Array.isArray(payload?.warnings), true);
+        assert.match(JSON.stringify(payload.warnings), /offline screenshot fixture/);
         assert.ok(uploadCount >= 1, 'fake upload endpoint was not called');
 
         console.log('MCP fallback regression: PASS');
