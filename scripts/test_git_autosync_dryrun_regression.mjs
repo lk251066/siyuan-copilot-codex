@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const filePath = 'src/ai-sidebar.svelte';
-const source = readFileSync(filePath, 'utf8');
+const source = readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
 
 function ensureIncludes(label, text) {
     assert.equal(

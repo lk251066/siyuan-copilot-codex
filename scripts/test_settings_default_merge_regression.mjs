@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const read = file => readFileSync(join(process.cwd(), file), 'utf8');
+const read = file => readFileSync(join(process.cwd(), file), 'utf8').replace(/\r\n/g, '\n');
 
 const defaultSettingsSource = read('src/defaultSettings.ts');
 const indexSource = read('src/index.ts');
