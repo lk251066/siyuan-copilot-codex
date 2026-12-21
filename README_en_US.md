@@ -13,7 +13,7 @@ The development build reads both profile tables and top-level `profiles.fast.mod
 
 ## Overview
 
-- Current version: `v1.6.37` (2026-02-16)
+- Current version: `v1.6.38` (2026-12-21, source build)
 - Codex CLI only (`ask` / `agent`)
 - Model list is loaded from local config: `CODEX_HOME/config.toml` (fallback: `~/.codex/config.toml`)
 - Keeps practical features: sessions, context references, attachments, MCP tool self-check
@@ -29,9 +29,14 @@ The development build reads both profile tables and top-level `profiles.fast.mod
 
 ## Installation
 
-1. Install `siyuan-copilot-codex` from SiYuan Bazaar, or copy it into `data/plugins/siyuan-copilot-codex`
-2. Ensure `codex` command is available locally
-3. Enable `Codex CLI` in plugin settings and set working directory (`--cd`)
+For a source build, run `npm ci`, `npm test` and `npm run build` with Node.js 24. In SiYuan Desktop open Settings → Marketplace → Downloaded → Plugins → Install local package and select `package.zip`. Back up your workspace before upgrading. The download link above may point to an earlier release.
+
+### Codex CLI and tool permissions
+
+- Ask and Agent select the conversation style. The run mode and your Codex tool policy determine whether writes can succeed. Start read-only in an empty test notebook.
+- Set the API address of the current workspace when using a non-default port. A block reference reads one block. A document reference exports the full note.
+- Non-interactive `codex exec` cannot display an interactive approval prompt. If a tool requires approval, review [Codex MCP permissions](https://developers.openai.com/codex/config-reference/). Only authorize tools you trust and need. The plugin leaves global Codex settings alone.
+- Desktop checks used SiYuan 3.9.0 and Linux Codex CLI 0.179.0 with an isolated notebook and a local model fixture. Windows checks used CLI 0.177.3 for command launch, tool discovery, resume and cancellation.
 
 ## Usage
 

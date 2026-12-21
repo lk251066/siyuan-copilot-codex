@@ -127,9 +127,29 @@ async function main() {
     );
     chmodSync(fakeChromePath, 0o755);
 
+    const paragraph = 'Block 42';
+    const nativeText = paragraph + '\n{: id="20260101000000-abc1234" updated="20261221010101"}\n';
+    const wholeDocument = '# Note\n\nBlock 42\n\nAnother paragraph';
+    let exportCount = 0;
+    let updateCount = 0;
     let uploadCount = 0;
     const fakeAssetPath = '/assets/fallback-test.png';
     const server = http.createServer((req, res) => {
+        const routes = {
+            '/api/block/getBlockInfo': { rootID: 'document' },
+            '/api/block/getBlockKramdown': { kramdown: nativeText },
+            // Real desktop versions expand a paragraph id to its entire containing note here.
+            '/api/export/exportMdContent': { content: wholeDocument },
+            '/api/block/updateBlock': [],
+        };
+        if (req.method === 'POST' && Object.hasOwn(routes, req.url)) {
+            if (req.url === '/api/export/exportMdContent') exportCount++;
+            if (req.url === '/api/block/updateBlock') updateCount++;
+            req.resume();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 0, msg: '', data: routes[req.url] }));
+            return;
+        }
         if (req.method === 'POST' && req.url === '/api/asset/upload') {
             uploadCount += 1;
             req.on('data', () => {});
@@ -207,6 +227,24 @@ async function main() {
         assert.equal(!!screenshotTool?.inputSchema?.properties?.anchorBlockId, true);
         assert.equal(!!screenshotTool?.inputSchema?.properties?.dryRun, true);
         assert.equal(String(screenshotTool?.description || '').includes('fallback'), true);
+
+        const call = async (name, args) => {
+            const result = await rpc.call('tools/call', { name, arguments: args }, 5000);
+            assert.ok(!result.isError, JSON.stringify(result));
+            return JSON.parse(result.content[0].text);
+        };
+        const read = 'siyuan_get_block_content';
+        assert.equal(await call(read, { id: 'paragraph' }), paragraph);
+        assert.equal(await call(read, { id: 'paragraph', format: 'kramdown' }), nativeText);
+        const edit = await call('siyuan_update_block', { id: 'paragraph', data: 'Block 43' });
+        assert.equal(edit.operation.oldContent, nativeText);
+        assert.equal(edit.operation.oldContentForDisplay, paragraph);
+        assert.equal(edit.operation.newContentForDisplay, 'Block 43');
+        assert.equal(updateCount, 1);
+        assert.equal(exportCount, 0, 'a block operation must never export its parent note');
+        assert.equal(await call(read, { id: 'document' }), wholeDocument);
+        assert.equal(exportCount, 1);
+        console.log('MCP block scope, document export and edit snapshots: PASS');
 
         const screenshotCall = await rpc.call(
             'tools/call',

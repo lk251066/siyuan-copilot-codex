@@ -2,7 +2,7 @@
   "name": "siyuan-copilot-codex",
   "author": "lk251066",
   "url": "https://github.com/lk251066/siyuan-copilot-codex",
-  "version": "1.6.37",
+  "version": "1.6.38",
   "minAppVersion": "3.0.12",
   "backends": [
     "all"
@@ -16,12 +16,12 @@
     "zh_CN": "Codex"
   },
   "description": {
-    "default": "Personal-use Codex plugin. Updated when possible.",
-    "zh_CN": "个人自用 Codex 插件，随缘更新。"
+    "default": "Ask about selected blocks and edit notes in SiYuan Desktop with Codex CLI.",
+    "zh_CN": "在思源桌面端用 Codex CLI 引用笔记块、提问和查看修改差异。"
   },
   "readme": {
     "default": "README_en_US.md",
     "zh_CN": "README.md"
   },
-  "keywords": []
+  "keywords": ["Codex", "MCP", "AI"]
 }

@@ -38,8 +38,13 @@ const checks = [
         pass: source.includes('function shouldQueueCurrentDraft(): boolean {\n        return isLoading && hasComposedPayloadForSend();\n    }'),
     },
     {
-        name: 'codex send flow triggers queue drain in finally',
-        pass: source.includes('} finally {\n                void processQueuedCodexSends();'),
+        name: 'codex send flow releases the cancelled writer before draining the queue in finally',
+        pass: /\} finally \{\s*isLoading = false;\s*abortController = null;\s*activeCodexController = null;\s*void processQueuedCodexSends\(\);\s*\}/.test(source.replace(/\/\/[^\n]*/g, '')),
+    },
+    {
+        name: 'abort handler keeps the queue closed until the CLI exits',
+        pass: source.includes('const stoppingCodex = activeCodexController === abortController;') &&
+            /if \(!stoppingCodex\) \{\s*isLoading = false;\s*abortController = null;/.test(source),
     },
     {
         name: 'send button uses unified click handler',

@@ -58,6 +58,8 @@
     import { AVAILABLE_TOOLS, executeToolCall } from './tools';
     import {
         runCodexExec,
+        isCodexAnswer,
+        codexToolFailed,
         type CodexExecEvent,
         getDefaultSiyuanMcpScriptPath,
     } from './codex/codex-runner';
@@ -169,6 +171,7 @@
 
     // 中断控制
     let abortController: AbortController | null = null;
+    let activeCodexController: AbortController | null = null;
     let isAborted = false; // 标记是否已中断，防止中断后 onComplete 重复添加消息
     let queuedCodexSendDrafts: QueuedCodexSendDraft[] = [];
     let isProcessingQueuedCodexSend = false;
@@ -634,7 +637,7 @@
         return await new Promise((resolve, reject) => {
             const child = childProcess.spawn(nodeCmd, [scriptPath], {
                 env,
-                shell: isWindowsPlatform(),
+                shell: false,
                 windowsHide: true,
             });
 
@@ -828,7 +831,7 @@
             const payload = await new Promise<any>((resolve, reject) => {
                 const child = childProcess.spawn(nodeCmd, [scriptPath], {
                     env,
-                    shell: isWindowsPlatform(),
+                    shell: false,
                     windowsHide: true,
                 });
 
@@ -1073,6 +1076,15 @@
         }
     }
 
+    // The export API expands a single block to the entire document. Only
+    // export when the user selected the document, including legacy references.
+    async function contextMarkdown(id: string, type?: ContextDocument['type']) {
+        const isDoc = type ? type === 'doc' : (await getBlockByID(id))?.type === 'd';
+        if (isDoc) return exportMdContent(id, false, false, 2, 0, false);
+        const block = await getBlockKramdown(id);
+        return { content: stripKramdownIdMarkersForDisplay(block?.kramdown || '') };
+    }
+
     // 更新上下文文档内容以匹配当前模式
     async function updateContextDocumentsForMode() {
         if (contextDocuments.length === 0) return;
@@ -1105,7 +1117,7 @@
                     }
                 } else {
                     // ask模式：获取Markdown格式
-                    const data = await exportMdContent(doc.id, false, false, 2, 0, false);
+                    const data = await contextMarkdown(doc.id, doc.type);
                     if (data && data.content) {
                         content = data.content;
                     } else {
@@ -1184,7 +1196,7 @@
                     const blockData = await getBlockKramdown(doc.id);
                     content = (blockData && blockData.kramdown) || doc.content;
                 } else {
-                    const data = await exportMdContent(doc.id, false, false, 2, 0, false);
+                    const data = await contextMarkdown(doc.id, doc.type);
                     content = (data && data.content) || doc.content;
                 }
                 contextDocumentsWithLatestContent.push({
@@ -1378,7 +1390,7 @@
                     const blockData = await getBlockKramdown(doc.id);
                     content = (blockData && blockData.kramdown) || doc.content;
                 } else {
-                    const data = await exportMdContent(doc.id, false, false, 2, 0, false);
+                    const data = await contextMarkdown(doc.id, doc.type);
                     content = (data && data.content) || doc.content;
                 }
                 contextDocumentsWithLatestContent.push({
@@ -1509,6 +1521,7 @@
     let pendingToolCall: ToolCall | null = null; // 待批准的工具调用
     let isToolApprovalDialogOpen = false; // 工具批准对话框是否打开
     let isToolConfigLoaded = false; // 标记工具配置是否已加载
+    let savedToolsSnapshot = '';
 
     // 多模型对话
     let enableMultiModel = false; // 是否启用多模型模式
@@ -1830,9 +1843,10 @@
         document.removeEventListener('selectionchange', handleSelectionChangeForAutoScroll);
         window.removeEventListener(addChatContextEvent, onAddChatContextEvent);
 
-        // 保存工具配置
-        if (isToolConfigLoaded) {
-            await saveToolsConfig();
+        // Stop the CLI before the desktop host invalidates this component.
+        if (abortController) {
+            isAborted = true;
+            abortController.abort();
         }
 
         // 如果有未保存的更改，自动保存当前会话
@@ -3201,7 +3215,7 @@
         if (userContextDocuments.length > 0) {
             for (const doc of userContextDocuments) {
                 try {
-                    const data = await exportMdContent(doc.id, false, false, 2, 0, false);
+                    const data = await contextMarkdown(doc.id, doc.type);
                     if (data && data.content) {
                         contextDocumentsWithLatestContent.push({
                             id: doc.id,
@@ -4309,7 +4323,7 @@
     }
 
     function stripKramdownIdMarkersForDisplay(content: string): string {
-        return String(content || '').replace(/\{:\s*id="[^"]+"\s*\}/g, '').trim();
+        return String(content || '').replace(/\{:[ \t]*id="[^"\n]+"(?:[ \t]+[\w-]+="[^"\n]*")*[ \t]*\}/g, '').trim();
     }
 
     function normalizeEditOperationFilePath(rawPath: unknown): string {
@@ -4945,6 +4959,7 @@
         const prompt = promptParts.join('\n\n---\n\n');
 
         const stderrLines: string[] = [];
+        let turnFailure = '';
         const codexToolEditOperations: EditOperation[] = [];
         const codexToolEditOperationKeys = new Set<string>();
         const codexToolEditOperationPending = new Map<string, EditOperation>();
@@ -5194,8 +5209,9 @@
             scheduleScroll();
         };
 
-        // Create AbortController for unified abort handling.
-        abortController = new AbortController();
+        const controller = new AbortController();
+        abortController = controller;
+        activeCodexController = controller;
         const fs = nodeRequireForSidebar<any>('fs');
         const mcpResolved = resolveSiyuanMcpScriptPath();
         if (!fs.existsSync(mcpResolved.scriptPath)) {
@@ -5219,6 +5235,11 @@
 
                 const type = String(event?.type || '');
                 const typeLower = type.toLowerCase();
+                if (type === 'turn.failed' || type === 'error') {
+                    turnFailure = String(event?.error?.message || event?.message || event?.error || type);
+                    return;
+                }
+                if (type === 'turn.completed') turnFailure = '';
                 const nativeContextPercent = extractCodexNativeContextPercent(event);
                 if (nativeContextPercent !== null) {
                     codexNativeContextPercent = nativeContextPercent;
@@ -5250,29 +5271,15 @@
                         try {
                             if (!String(operation.oldContent || '').trim()) {
                                 const blockData = await getBlockKramdown(operation.blockId);
-                                if (blockData?.kramdown) {
+                                if (blockData?.kramdown && !operation.oldContent) {
                                     operation.oldContent = blockData.kramdown;
                                 }
                             }
                         } catch {
                             // ignore
                         }
-                        try {
-                            if (!String(operation.oldContentForDisplay || '').trim()) {
-                                const mdData = await exportMdContent(
-                                    operation.blockId,
-                                    false,
-                                    false,
-                                    2,
-                                    0,
-                                    false
-                                );
-                                if (mdData?.content) {
-                                    operation.oldContentForDisplay = mdData.content;
-                                }
-                            }
-                        } catch {
-                            // ignore
+                        if (!operation.oldContentForDisplay && operation.oldContent) {
+                            operation.oldContentForDisplay = stripKramdownIdMarkersForDisplay(operation.oldContent);
                         }
                     })();
                     codexToolSnapshotTasks.set(snapshotKey, task);
@@ -5298,10 +5305,10 @@
                         if (!existing) {
                             codexToolEditOperationPending.set(fingerprint, target);
                         } else {
-                            if (!existing.oldContent && operation.oldContent) {
+                            if (operation.oldContent) {
                                 existing.oldContent = operation.oldContent;
                             }
-                            if (!existing.oldContentForDisplay && operation.oldContentForDisplay) {
+                            if (operation.oldContentForDisplay) {
                                 existing.oldContentForDisplay = operation.oldContentForDisplay;
                             }
                             if (!existing.newContentForDisplay && operation.newContentForDisplay) {
@@ -5425,6 +5432,10 @@
                     // Non-thinking items start a new chronological phase.
                     finishActiveThinkingSegment();
 
+                    if (isCodexAnswer(item)) {
+                        appendAssistant(itemText);
+                        return;
+                    }
                     if (
                         itemTypeLower.includes('agent_message') &&
                         !itemTypeLower.includes('assistant')
@@ -5436,11 +5447,6 @@
                             type,
                             itemType
                         );
-                        return;
-                    }
-
-                    if (itemTypeLower === 'assistant_message') {
-                        appendAssistant(itemText);
                         return;
                     }
 
@@ -5522,12 +5528,11 @@
                             });
                         }
                         if (type === 'item.completed') {
-                            const traceEditOperations = appendCodexToolEditOperations(
-                                name,
-                                input,
-                                output,
-                                'completed'
-                            );
+                            // item.completed is also emitted for rejected MCP writes.
+                            // Never derive an applied edit or an undo action from rejected arguments.
+                            const failed = codexToolFailed(item);
+                            const traceEditOperations = failed ? [] :
+                                appendCodexToolEditOperations(name, input, output, 'completed');
                             appendTraceFromToolEvent({
                                 phase: 'completed',
                                 toolName: name || itemType || 'tool',
@@ -5535,8 +5540,8 @@
                                 eventType: type,
                                 callId: extractToolCallIdFromUnknown(item),
                                 argsRaw: input,
-                                outputRaw: output,
-                                status: 'completed',
+                                outputRaw: output ?? item.error?.message ?? item.error,
+                                status: failed ? 'error' : 'completed',
                                 editOperations: traceEditOperations,
                             });
                         }
@@ -5652,36 +5657,23 @@
                 // Filter noisy internal logs that are not actionable for users
                 if (line.includes('state db missing rollout path')) return;
 
+                // The CLI also sends routine approval notices here. Keep the
+                // diagnostic tail for failures without inventing failed tools.
                 stderrLines.push(line);
-                // Surface a small amount of stderr in tool track to help debugging.
-                if (stderrLines.length <= 5) {
-                    appendTraceFromToolEvent({
-                        phase: 'completed',
-                        toolName: 'stderr',
-                        itemType: 'stderr',
-                        eventType: 'stderr',
-                        callId: `stderr-${stderrLines.length}`,
-                        outputRaw: line,
-                        status: 'error',
-                    });
-                }
+                if (stderrLines.length > 10) stderrLines.shift();
             },
         });
 
-        abortController.signal.addEventListener(
-            'abort',
-            () => {
-                handle.abort();
-            },
-            { once: true }
-        );
+        controller.signal.addEventListener('abort', handle.abort, { once: true });
 
         const result = await handle.completed;
+        controller.signal.removeEventListener('abort', handle.abort);
+        if (controller.signal.aborted) return;
         if (result.threadId) {
             await setCurrentSessionCodexThreadId(result.threadId);
         }
 
-        if (isAborted) return;
+        if (controller.signal.aborted) return;
 
         if (codexToolSnapshotTasks.size > 0) {
             await Promise.allSettled(Array.from(codexToolSnapshotTasks.values()));
@@ -5690,6 +5682,7 @@
         await ensureTraceEditOperationFilePaths(streamingCodexTimeline);
         await ensureTraceEditOperationFilePaths(streamingToolCalls);
         await ensureTraceEditOperationFilePaths(streamingSearchCalls);
+        if (controller.signal.aborted) return;
         finishActiveThinkingSegment();
         markThinkingTimelineCompleted();
 
@@ -5709,13 +5702,15 @@
         const fallbackSubAgentText = primaryText ? '' : resolveSubAgentFallbackText();
         const finalText = convertLatexToMarkdown(primaryText || fallbackSubAgentText);
 
-        if (!finalText.trim() && stderrLines.length > 0) {
-            throw new Error(stderrLines.slice(-10).join('\n'));
+        if (turnFailure || result.exitCode !== 0 || !finalText.trim()) {
+            const reason = turnFailure || stderrLines.slice(-10).join('\n') ||
+                (result.exitCode === 0 ? 'Codex did not return a message.' : 'Codex exit: ' + (result.signal || result.exitCode));
+            throw new Error(reason);
         }
 
         const assistantMessage: Message = {
             role: 'assistant',
-            content: finalText || '(no output)',
+            content: finalText,
         };
 
         if (streamingThinking) assistantMessage.thinking = streamingThinking;
@@ -5739,8 +5734,6 @@
         streamingSearchCalls = [];
         streamingToolCalls = [];
         isThinkingPhase = false;
-        isLoading = false;
-        abortController = null;
         hasUnsavedChanges = true;
 
         await saveCurrentSession(true);
@@ -6037,7 +6030,7 @@
                         }
                     } else {
                         // ask模式：获取Markdown格式
-                        const data = await exportMdContent(doc.id, false, false, 2, 0, false);
+                        const data = await contextMarkdown(doc.id, doc.type);
                         if (data && data.content) {
                             content = data.content;
                         } else {
@@ -6140,15 +6133,17 @@
                     messages = [...messages, errorMessage];
                     hasUnsavedChanges = true;
                 }
-                isLoading = false;
                 streamingMessage = '';
- streamingThinking = '';
- streamingCodexTimeline = [];
- streamingToolCalls = [];
+                streamingThinking = '';
+                streamingCodexTimeline = [];
+                streamingToolCalls = [];
                 streamingSearchCalls = [];
                 isThinkingPhase = false;
-                abortController = null;
             } finally {
+                // Do not release the writer until both the CLI and session save have settled.
+                isLoading = false;
+                abortController = null;
+                activeCodexController = null;
                 void processQueuedCodexSends();
             }
             return;
@@ -7154,23 +7149,8 @@
                                                 op.oldContent = blockData.kramdown;
                                             }
 
-                                            // 获取Markdown格式（用于显示差异）
-                                            const mdData = await exportMdContent(
-                                                op.blockId,
-                                                false,
-                                                false,
-                                                2,
-                                                0,
-                                                false
-                                            );
-                                            if (mdData && mdData.content) {
-                                                op.oldContentForDisplay = mdData.content;
-                                            }
-
-                                            // 处理newContent用于显示（移除kramdown ID标记）
-                                            op.newContentForDisplay = op.newContent
-                                                .replace(/\{:\s*id="[^"]+"\s*\}/g, '')
-                                                .trim();
+                                            op.oldContentForDisplay = stripKramdownIdMarkersForDisplay(op.oldContent || '');
+                                            op.newContentForDisplay = stripKramdownIdMarkersForDisplay(op.newContent || '');
                                         } catch (error) {
                                             console.error(`获取块 ${op.blockId} 内容失败:`, error);
                                         }
@@ -7297,6 +7277,8 @@
     function abortMessage() {
         clearQueuedCodexSendDrafts(true);
         if (abortController) {
+            const stoppingCodex = activeCodexController === abortController;
+            if (stoppingCodex && abortController.signal.aborted) return;
             abortController.abort();
             isAborted = true; // 设置中断标志，防止 onComplete 再次添加消息
 
@@ -7359,7 +7341,6 @@
                 streamingToolCalls = [];
                 streamingSearchCalls = [];
                 isThinkingPhase = false;
-                isLoading = false;
 
                 // 转换 LaTeX 数学公式格式为 Markdown 格式
                 const convertedMessage = convertLatexToMarkdown(tempStreamingMessage);
@@ -7389,9 +7370,13 @@
                 streamingToolCalls = [];
                 streamingSearchCalls = [];
                 isThinkingPhase = false;
-                isLoading = false;
             }
-            abortController = null;
+            // A new draft can queue while the cancelled CLI still owns the thread.
+            // Only its completion handler can reopen that thread for writing.
+            if (!stoppingCodex) {
+                isLoading = false;
+                abortController = null;
+            }
         } else if (isLoading) {
             isLoading = false;
             isThinkingPhase = false;
@@ -9150,25 +9135,9 @@
                 const blockData = await getBlockKramdown(blockId);
                 if (blockData && blockData.kramdown) {
                     // 获取Markdown格式用于生成友好的显示标题
-                    let displayTitle = '块内容';
-                    try {
-                        const mdData = await exportMdContent(blockId, false, false, 2, 0, false);
-                        if (mdData && mdData.content) {
-                            const contentPreview = mdData.content.replace(/\n/g, ' ').trim();
-                            displayTitle =
-                                contentPreview.length > 20
-                                    ? contentPreview.substring(0, 20) + '...'
-                                    : contentPreview || (isDoc ? '文档内容' : '块内容');
-                        }
-                    } catch (error) {
-                        console.warn('获取Markdown预览失败，使用kramdown生成标题:', error);
-                        // 降级使用kramdown生成标题
-                        const contentPreview = blockData.kramdown.replace(/\n/g, ' ').trim();
-                        displayTitle =
-                            contentPreview.length > 20
-                                ? contentPreview.substring(0, 20) + '...'
-                                : contentPreview || (isDoc ? '文档内容' : '块内容');
-                    }
+                    const preview = stripKramdownIdMarkersForDisplay(blockData.kramdown).replace(/\n/g, ' ');
+                    const displayTitle = preview.length > 20 ? preview.slice(0, 20) + '...' :
+                        preview || (isDoc ? '文档内容' : '块内容');
 
                     contextDocuments = [
                         ...contextDocuments,
@@ -9184,7 +9153,7 @@
             }
 
             // ask模式：获取块的Markdown内容
-            const data = await exportMdContent(blockId, false, false, 2, 0, false);
+            const data = await contextMarkdown(blockId, isDoc ? 'doc' : 'block');
             if (data && data.content) {
                 // 检查是否为纯图片块（只包含图片Markdown语法）
                 const content = data.content.trim();
@@ -10162,31 +10131,30 @@
             selectedTools = [];
         } finally {
             // 标记配置已加载完成，此后才允许自动保存
+            savedToolsSnapshot = JSON.stringify(selectedTools);
             isToolConfigLoaded = true;
         }
     }
 
-    async function saveToolsConfig() {
+    async function saveToolsConfig(tools: ToolConfig[]) {
         // 只在配置加载完成后才保存，避免初始化时覆盖已保存的配置
         if (!isToolConfigLoaded) {
             return;
         }
+        const snapshot = JSON.stringify(tools);
+        if (snapshot === savedToolsSnapshot) return;
+        savedToolsSnapshot = snapshot;
         try {
-            await plugin.saveData('agent-tools-config.json', { selectedTools });
+            await plugin.saveData('agent-tools-config.json', { selectedTools: tools });
         } catch (error) {
+            if (savedToolsSnapshot === snapshot) savedToolsSnapshot = '';
             console.error('[ToolConfig] Save error:', error);
         }
     }
 
-    // 监听工具选择变化，自动保存
-    $: {
-        // 只在配置加载完成后，且确实有变化时才保存
-        if (isToolConfigLoaded && selectedTools) {
-            // 使用 tick 确保在下一个事件循环保存，避免频繁保存
-            tick().then(() => {
-                saveToolsConfig();
-            });
-        }
+    // SiYuan 3.9 closes plugin storage on unload. Persist user changes while the panel is live.
+    $: if (isToolConfigLoaded && selectedTools) {
+        void saveToolsConfig(selectedTools);
     }
 
     // 获取工具的显示名称
@@ -10500,46 +10468,27 @@
             // 插入操作：旧内容为空，新内容为要插入的内容
             const newMdContent =
                 operation.newContentForDisplay ||
-                operation.newContent.replace(/\{:\s*id="[^"]+"\s*\}/g, '').trim();
+                operation.newContent.replace(/\{:[ \t]*id="[^"\n]+"(?:[ \t]+[\w-]+="[^"\n]*")*[ \t]*\}/g, '').trim();
 
             currentDiffOperation = {
                 ...operation,
                 oldContent: '', // 插入操作没有旧内容
-                newContent: operation.newContentForDisplay || newMdContent,
+                newContent: newMdContent,
             };
         } else {
             // 更新操作
             // 使用保存的Markdown格式内容来显示差异
             // 这样可以看到真正的修改前内容，即使块已经被修改了
-            const oldMdContent = operation.oldContentForDisplay || operation.oldContent || '';
-            const newMdContent =
-                operation.newContentForDisplay ||
-                operation.newContent.replace(/\{:\s*id="[^"]+"\s*\}/g, '').trim();
-
-            // 如果没有保存的显示内容（兼容旧数据），尝试实时获取
-            if (!operation.oldContentForDisplay) {
-                try {
-                    const oldMdData = await exportMdContent(
-                        operation.blockId,
-                        false,
-                        false,
-                        2,
-                        0,
-                        false
-                    );
-                    if (oldMdData?.content) {
-                        operation.oldContentForDisplay = oldMdData.content;
-                    }
-                } catch (error) {
-                    console.error('获取块内容失败:', error);
-                }
-            }
+            const oldMdContent = operation.oldContentForDisplay ||
+                stripKramdownIdMarkersForDisplay(operation.oldContent || '');
+            const newMdContent = operation.newContentForDisplay ||
+                stripKramdownIdMarkersForDisplay(operation.newContent || '');
 
             // 创建用于显示的临时operation对象
             currentDiffOperation = {
                 ...operation,
-                oldContent: operation.oldContentForDisplay || oldMdContent,
-                newContent: operation.newContentForDisplay || newMdContent,
+                oldContent: oldMdContent,
+                newContent: newMdContent,
             };
         }
 
@@ -12441,7 +12390,7 @@
                     }
                 } else {
                     // 问答模式：获取Markdown格式
-                    const data = await exportMdContent(doc.id, false, false, 2, 0, false);
+                    const data = await contextMarkdown(doc.id, doc.type);
                     if (data && data.content) {
                         content = data.content;
                     } else {

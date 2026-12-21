@@ -1,6 +1,6 @@
 {
   "name": "siyuan-copilot-codex",
-  "version": "1.6.37",
+  "version": "1.6.38",
   "type": "module",
   "description": "SiYuan desktop assistant for Codex CLI",
   "repository": "github:lk251066/siyuan-copilot-codex",
@@ -19,7 +19,8 @@
     "update-version": "node --no-warnings ./scripts/update_version.js",
     "make-install": "vite build && node --no-warnings ./scripts/make_install.js",
     "test:models": "node scripts/test_models.mjs",
-    "test": "npm run test:models && npm run test:settings-merge && npm run test:codex-queue && npm run test:git-dryrun && npm run test:mcp-fallback"
+    "test:runner": "node scripts/test_codex_runner.mjs",
+    "test": "npm run test:models && npm run test:runner && npm run test:settings-merge && npm run test:codex-queue && npm run test:git-dryrun && npm run test:mcp-fallback"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^3.1.0",
@@ -42,6 +43,7 @@
   },
   "dependencies": {
     "@mozilla/readability": "^0.5.0",
+    "cross-spawn": "7.1.2",
     "katex": "^0.16.25"
   },
   "private": true,

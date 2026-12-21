@@ -121,7 +121,7 @@ export default defineConfig({
                 ])
             ],
 
-            external: ["siyuan", "process"],
+            external: ["siyuan", "process", "child_process", "fs", "path"],
 
             output: {
                 exports: "named",

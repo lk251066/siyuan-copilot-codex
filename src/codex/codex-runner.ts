@@ -1,9 +1,25 @@
+import spawn from 'cross-spawn';
+
 export type CodexRunMode = 'read_only' | 'workspace_write' | 'fully_open';
 export type CodexReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
 
 export interface CodexExecEvent {
     type: string;
     [key: string]: any;
+}
+
+// Codex uses agent_message for normal exec replies. Only separately identified
+// delegates belong in the sub-agent timeline.
+export function isCodexAnswer(item: CodexExecEvent): boolean {
+    const type = String(item.type || '').toLowerCase();
+    return type === 'assistant_message' || (type === 'agent_message' &&
+        !item.agent_id && !item.agentId && !item.subagent_id && !item.subagentId &&
+        !item.delegate_id && !item.delegateId);
+}
+
+export function codexToolFailed(item: CodexExecEvent): boolean {
+    return ['failed', 'error', 'cancelled', 'canceled'].includes(String(item.status).toLowerCase()) ||
+        Boolean(item.error || item.result?.isError || item.result?.is_error);
 }
 
 export interface RunCodexExecOptions {
@@ -62,11 +78,6 @@ export function getDefaultSiyuanMcpScriptPath(): string {
     return path.join(getPluginRootDir(), 'mcp', 'siyuan-mcp', 'index.cjs');
 }
 
-function escapeTomlLiteralString(value: string): string {
-    // TOML literal string: single quotes; escape single quote by doubling it.
-    return value.replace(/'/g, "''");
-}
-
 function resolveMcpNodeCommand(): string {
     if (isWindows()) return 'node';
     if (!isMac()) return 'node';
@@ -99,14 +110,11 @@ function resolveCodexCliCommand(cliPathRaw: string | undefined): string {
 }
 
 function buildMcpOverrides(siyuanMcpScriptPath: string, nodeCmd: string): string[] {
-    const scriptLiteral = escapeTomlLiteralString(siyuanMcpScriptPath);
-    const nodeLiteral = escapeTomlLiteralString(nodeCmd);
+    // A command selects stdio. Codex rejects a separate 'type' field.
+    // JSON string escaping also produces TOML basic strings for file paths.
     return [
-        // Transport
-        'mcp_servers.siyuan.type=stdio',
-        `mcp_servers.siyuan.command='${nodeLiteral}'`,
-        // args is TOML array of literal strings to avoid backslash escaping
-        `mcp_servers.siyuan.args=['${scriptLiteral}']`,
+        `mcp_servers.siyuan.command=${JSON.stringify(nodeCmd)}`,
+        `mcp_servers.siyuan.args=${JSON.stringify([siyuanMcpScriptPath])}`,
         // pass sensitive values via env var names (value stays in env, not CLI args)
         `mcp_servers.siyuan.env_vars=['SIYUAN_API_URL','SIYUAN_API_TOKEN','SIYUAN_MCP_READ_ONLY']`,
         'mcp_servers.siyuan.startup_timeout_sec=30',
@@ -120,7 +128,7 @@ function buildRunModeArgs(runMode: CodexRunMode | undefined): string[] {
         return ['--dangerously-bypass-approvals-and-sandbox'];
     }
     if (mode === 'workspace_write') {
-        return ['--full-auto'];
+        return ['-s', 'workspace-write'];
     }
     return ['-s', 'read-only'];
 }
@@ -136,8 +144,7 @@ function normalizeReasoningEffort(value: unknown): CodexReasoningEffort | '' {
 function buildReasoningEffortOverrides(effortRaw: unknown): string[] {
     const effort = normalizeReasoningEffort(effortRaw);
     if (!effort) return [];
-    const effortLiteral = escapeTomlLiteralString(effort);
-    return [`model_reasoning_effort='${effortLiteral}'`];
+    return [`model_reasoning_effort='${effort}'`];
 }
 
 export function runCodexExec(options: RunCodexExecOptions): RunCodexExecHandle {
@@ -184,14 +191,17 @@ export function runCodexExec(options: RunCodexExecOptions): RunCodexExecHandle {
     }
     env.SIYUAN_MCP_READ_ONLY = (options.runMode || 'read_only') === 'read_only' ? '1' : '0';
 
-    const child = childProcess.spawn(cliPath, args, {
+    const child = spawn(cliPath, args, {
         cwd: options.workingDir,
         env,
-        shell: isWindows() || /\.(cmd|bat)$/i.test(cliPath),
+        // Only the Windows command shims need a shell. cross-spawn handles
+        // quoting for those and keeps the argument vector intact elsewhere.
+        detached: !isWindows(),
         windowsHide: true,
     });
 
-    let stdoutBuf = '';
+    let closed = false;
+    let stopTimer: ReturnType<typeof setTimeout> | undefined;
     let capturedThreadId: string | undefined = undefined;
     let aborted = false;
 
@@ -206,66 +216,63 @@ export function runCodexExec(options: RunCodexExecOptions): RunCodexExecHandle {
         }
     };
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-        stdoutBuf += chunk.toString('utf8');
-        while (true) {
-            const idx = stdoutBuf.indexOf('\n');
-            if (idx === -1) break;
-            const line = stdoutBuf.slice(0, idx).replace(/\r$/, '');
-            stdoutBuf = stdoutBuf.slice(idx + 1);
-            if (!line.trim()) continue;
-            try {
-                const ev = JSON.parse(line) as CodexExecEvent;
-                emitEvent(ev);
-            } catch {
-                // Non-JSON lines (warnings) should still be surfaced for debugging.
-                options.onStdErr?.(line);
-            }
+    // readline handles UTF-8 characters split across chunks and an unterminated last JSON line.
+    const { createInterface } = nodeRequire<typeof import('readline')>('readline');
+    if (child.stdout) createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+        if (!line.trim() || aborted) return;
+        try {
+            emitEvent(JSON.parse(line) as CodexExecEvent);
+        } catch {
+            options.onStdErr?.(line);
         }
     });
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        const lines = text.split(/\r?\n/).filter(Boolean);
-        for (const line of lines) options.onStdErr?.(line);
+    if (child.stderr) createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', line => {
+        if (line && !aborted) options.onStdErr?.(line);
     });
-
-    // Write prompt to stdin.
-    try {
-        child.stdin?.write(options.prompt);
-        child.stdin?.write('\n');
-        child.stdin?.end();
-    } catch (e) {
-        options.onStdErr?.(`Failed to write prompt to codex stdin: ${(e as Error).message}`);
-    }
+    child.stdin?.on('error', (error: Error) => {
+        if (!aborted) options.onStdErr?.(error.message);
+    });
+    child.stdin?.end(options.prompt + '\n');
 
     const abort = () => {
-        if (aborted) return;
+        if (aborted || closed) return;
         aborted = true;
-        try {
-            if (isWindows() && child.pid) {
-                // Kill process tree on Windows.
-                childProcess.spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], {
-                    windowsHide: true,
-                    shell: true,
-                });
-            }
-        } catch {
-            // ignore
-        }
-        try {
-            child.kill();
-        } catch {
-            // ignore
+        if (!child.pid) return;
+        if (isWindows()) {
+            // Killing the shim before taskkill enumerates its children orphans the CLI.
+            const killer = childProcess.spawn('taskkill.exe', ['/T', '/F', '/PID', String(child.pid)], {
+                windowsHide: true,
+                stdio: 'ignore',
+            });
+            killer.on('error', () => { if (!closed) child.kill(); });
+            killer.on('close', code => { if (code !== 0 && !closed) child.kill(); });
+        } else {
+            // Interrupt the CLI first so it can close its thread writer before resume.
+            // A wrapper that ignores Ctrl-C must not strand its descendants.
+            const group = -child.pid;
+            const signalGroup = (signal: NodeJS.Signals) => {
+                if (closed) return;
+                try {
+                    nodeRequire<typeof import('process')>('process').kill(group, signal);
+                } catch {
+                    child.kill(signal);
+                }
+            };
+            signalGroup('SIGINT');
+            stopTimer = setTimeout(() => signalGroup('SIGKILL'), 4000);
         }
     };
 
     const completed = new Promise<{ exitCode: number | null; signal: string | null; threadId?: string }>(
         (resolve) => {
             child.on('close', (code: number | null, signal: string | null) => {
+                closed = true;
+                clearTimeout(stopTimer);
                 resolve({ exitCode: code, signal, threadId: capturedThreadId });
             });
             child.on('error', (err: Error) => {
+                closed = true;
+                clearTimeout(stopTimer);
                 if (!aborted) {
                     options.onStdErr?.(`Codex process error: ${err.message}`);
                 }

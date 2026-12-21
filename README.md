@@ -13,7 +13,7 @@
 
 ## 概览
 
-- 当前版本：`v1.6.37`（2026-02-16）
+- 当前版本：`v1.6.38`（2026-12-21，源码版）
 - 仅支持 Codex CLI（`ask` / `agent`）
 - 模型列表读取本地配置：`CODEX_HOME/config.toml`（回退 `~/.codex/config.toml`）
 - 保留高频能力：会话管理、引用上下文、附件上传、MCP 工具自检
@@ -29,9 +29,14 @@
 
 ## 安装
 
-1. 在思源插件市场安装 `siyuan-copilot-codex`，或手动复制到 `data/plugins/siyuan-copilot-codex`
-2. 确保本机可执行 `codex` 命令
-3. 在插件设置中启用 `Codex CLI` 并设置工作目录（`--cd`）
+源码版安装请用 Node.js 24 运行 `npm ci`、`npm test` 和 `npm run build`。在思源桌面端依次打开「设置 → 集市 → 已下载 → 插件 → 安装本地包」，选择 `package.zip`。升级前先备份工作空间。上方下载链接指向最近的正式发布，版本可能不同。
+
+### Codex CLI 与工具权限
+
+- Ask 和 Agent 控制对话方式。实际写入权限由「Codex CLI → 运行模式」和用户的 Codex 工具授权共同决定。建议先用只读模式，在空白笔记本确认操作范围。
+- 使用非默认端口时，请填写当前工作空间的 API 地址。按块引用只读取所选块，按文档引用才会导出全文。
+- 非交互的 `codex exec` 无法在聊天中弹出工具授权。如果工具提示需要批准，请检查 [Codex 的 MCP 权限配置](https://developers.openai.com/codex/config-reference/)。仅为确实需要且信任的工具设置权限。插件不修改全局 Codex 配置。
+- 本轮在思源桌面版 3.9.0、Linux Codex CLI 0.179.0 和 Windows CLI 0.177.3 下验证。桌面测试使用隔离笔记本和本地模拟模型。Windows 测试覆盖 CLI 启动、工具发现、续聊和中断。
 
 ## 使用
 

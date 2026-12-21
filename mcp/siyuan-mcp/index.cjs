@@ -158,7 +158,7 @@ function clampLimitSql(sql) {
 }
 
 function stripKramdownIdMarkers(markdown) {
-    return String(markdown || '').replace(/\{:\s*id="[^"]+"\s*\}/g, '').trim();
+    return String(markdown || '').replace(/\{:[ \t]*id="[^"\n]+"(?:[ \t]+[\w-]+="[^"\n]*")*[ \t]*\}/g, '').trim();
 }
 
 async function getBlockKramdownById(id) {
@@ -1220,7 +1220,11 @@ async function tool_siyuan_get_block_content(args) {
     if (format === 'kramdown') {
         return await getBlockKramdownById(id);
     }
-    return await getBlockMarkdownById(id);
+    // SiYuan's Markdown export returns the entire parent document even for a
+    // paragraph id. Only use it when the caller selected the document itself.
+    const info = await siyuanFetch('/api/block/getBlockInfo', { id });
+    if (info?.rootID === id) return await getBlockMarkdownById(id);
+    return stripKramdownIdMarkers(await getBlockKramdownById(id));
 }
 
 async function tool_siyuan_insert_block(args) {
@@ -1286,18 +1290,9 @@ async function tool_siyuan_update_block(args) {
     if (!id) throw new Error('缺少参数 id');
     if (!data) throw new Error('缺少参数 data');
 
-    let oldContent = '';
-    let oldContentForDisplay = '';
-    try {
-        oldContent = await getBlockKramdownById(id);
-    } catch {
-        oldContent = '';
-    }
-    try {
-        oldContentForDisplay = await getBlockMarkdownById(id);
-    } catch {
-        oldContentForDisplay = '';
-    }
+    // Read exactly one pre-edit snapshot for both undo and display.
+    const oldContent = await getBlockKramdownById(id);
+    const oldContentForDisplay = stripKramdownIdMarkers(oldContent);
 
     const result = await siyuanFetch('/api/block/updateBlock', { dataType, data, id });
 
