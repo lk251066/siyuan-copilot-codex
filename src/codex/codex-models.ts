@@ -94,7 +94,9 @@ function collectModelsFromToml(content: string): string[] {
             continue;
         }
 
-        const modelMatch = line.match(/^model\s*=\s*(.+)$/);
+        // A root-level dotted key is equivalent to a [profiles.name] table.
+        const modelMatch = line.match(/^model\s*=\s*(.+)$/) ??
+            (currentSection === '' && line.match(/^profiles\s*\.\s*(?:[\w-]+|"[^"]+"|'[^']+')\s*\.\s*model\s*=\s*(.+)$/));
         if (modelMatch) {
             const modelId = normalizeModelId(parseTomlStringValue(modelMatch[1]));
             if (isLikelyModelId(modelId)) {

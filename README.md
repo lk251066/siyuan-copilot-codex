@@ -1,5 +1,12 @@
 # SiYuan Copilot Codex
 
+[![CI](https://github.com/lk251066/siyuan-copilot-codex/actions/workflows/ci.yml/badge.svg)](https://github.com/lk251066/siyuan-copilot-codex/actions/workflows/ci.yml)
+[中文](README.md) · [English](README_en_US.md) · [Download](https://github.com/lk251066/siyuan-copilot-codex/releases/latest) · [Issues](https://github.com/lk251066/siyuan-copilot-codex/issues/new/choose) · [Contributing](CONTRIBUTING.md)
+
+在思源桌面端选中笔记，先用 Ask 提问，再按需要切换到 Agent。首次试用建议使用测试笔记。请先在终端运行 `codex --version` 并完成登录。
+
+开发版的模型列表支持 `[profiles.fast]` 下的 `model` 和顶层 `profiles.fast.model` 两种写法，按名称去重。列表来自本地文件，具体可用性取决于你的账号和服务商。
+
 > 个人自用 Codex 版插件（仅保留 Codex CLI 工作流）  
 > 仓库：<https://github.com/lk251066/siyuan-copilot-codex>  
 > 原项目：<https://github.com/Achuan-2/siyuan-plugin-copilot>
@@ -72,10 +79,9 @@
 ## 开发与打包
 
 ```bash
-npm install
-npm run dev
+npm ci
+npm test
 npm run build
-npm run make-install
 ```
 
 - 构建目录：`dist/`

@@ -1,3 +1,8 @@
+## 开发中
+
+- 修复拉取模型时漏掉顶层 `profiles.fast.model` 等点分键的问题。
+- 为 Windows 和 Linux 增加构建与回归检查，更新贡献与反馈入口。
+
 ## v1.6.37 / 20260216
 - 🎨 P4（对标 VSCode Copilot Chat）：新增 `src/styles/copilot-tokens.scss`，将聊天消息卡片与 Diff 弹窗核心样式迁移到 token（颜色/边框/圆角/间距/阴影），保持现有交互与行为不变
 - 🧩 P4 样式治理：`ai-sidebar.svelte` 引入 token 层，减少对 `--b3-theme-*` 的直接耦合，便于后续按区域继续迁移

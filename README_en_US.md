@@ -1,5 +1,12 @@
 # SiYuan Copilot Codex
 
+[![CI](https://github.com/lk251066/siyuan-copilot-codex/actions/workflows/ci.yml/badge.svg)](https://github.com/lk251066/siyuan-copilot-codex/actions/workflows/ci.yml)
+[中文](README.md) · [English](README_en_US.md) · [Download](https://github.com/lk251066/siyuan-copilot-codex/releases/latest) · [Issues](https://github.com/lk251066/siyuan-copilot-codex/issues/new/choose) · [Contributing](CONTRIBUTING.md)
+
+Use Ask on a selected note in SiYuan Desktop before trying Agent on a test notebook. Check `codex --version` and sign in first.
+
+The development build reads both profile tables and top-level `profiles.fast.model` keys. A local entry does not guarantee provider access.
+
 > Personal Codex-focused fork (Codex CLI only)  
 > Repository: <https://github.com/lk251066/siyuan-copilot-codex>  
 > Original project: <https://github.com/Achuan-2/siyuan-plugin-copilot>
@@ -72,10 +79,9 @@ For full details, see `CHANGELOG.md`.
 ## Development & Packaging
 
 ```bash
-npm install
-npm run dev
+npm ci
+npm test
 npm run build
-npm run make-install
 ```
 
 - Build output: `dist/`

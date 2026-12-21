@@ -158,7 +158,21 @@ async function main() {
         const port = await listen(server);
         const apiUrl = `http://127.0.0.1:${port}`;
 
-        child = spawn('node', ['mcp/siyuan-mcp/index.cjs'], {
+        // Windows cannot spawn a shebang script as an executable. Only adapt
+        // the fixture command, keeping the actual MCP process and upload path.
+        const args = ['mcp/siyuan-mcp/index.cjs'];
+        if (process.platform === 'win32') {
+            const preload = path.join(tempRoot, 'launch-fixture.cjs');
+            writeFileSync(preload, `
+                const cp = require('node:child_process');
+                const spawn = cp.spawnSync;
+                cp.spawnSync = (cmd, args, options) => cmd === process.env.SIYUAN_MCP_CHROME_BIN
+                    ? spawn(process.execPath, [cmd, ...args], options)
+                    : spawn(cmd, args, options);
+            `);
+            args.unshift('--require', preload);
+        }
+        child = spawn(process.execPath, args, {
             cwd: process.cwd(),
             env: {
                 ...process.env,
