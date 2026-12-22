@@ -29,13 +29,15 @@ const checks = [
     {
         name: 'running send enqueues draft when loading and payload exists',
         pass:
-            source.includes('if (isLoading) {') &&
-            source.includes('if (!hasComposedPayloadForSend()) {') &&
+            source.includes('if (!queuedDraft && (isLoading || queuedCodexSendDrafts.length))') &&
+            source.includes('if (!hasComposedPayloadForSend(currentInput, currentAttachments)) {') &&
             source.includes('enqueueCurrentDraftForCodex();'),
     },
     {
-        name: 'queue predicate depends on loading + payload only',
-        pass: source.includes('function shouldQueueCurrentDraft(): boolean {\n        return isLoading && hasComposedPayloadForSend();\n    }'),
+        name: 'queue hint observes both input and attachments during a running turn',
+        pass: source.includes('$: hasDraft = hasComposedPayloadForSend(currentInput, currentAttachments);') &&
+            source.includes('$: willQueue = isLoading || queuedCodexSendDrafts.length > 0;') &&
+            /ai-sidebar__queue-hint[^>]*>\s*<span>\s*\{#if hasDraft\}/.test(source),
     },
     {
         name: 'codex send flow releases the cancelled writer before draining the queue in finally',
@@ -76,7 +78,7 @@ const checks = [
     },
     {
         name: 'send button is disabled when loading without draft payload',
-        pass: source.includes('(isLoading && !hasComposedPayloadForSend())'),
+        pass: source.includes('disabled={isPreparingSend || !hasDraft}'),
     },
 ];
 

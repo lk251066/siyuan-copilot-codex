@@ -175,6 +175,10 @@
     let isAborted = false; // 标记是否已中断，防止中断后 onComplete 重复添加消息
     let queuedCodexSendDrafts: QueuedCodexSendDraft[] = [];
     let isProcessingQueuedCodexSend = false;
+    let isPreparingSend = false;
+    let sendEpoch = 0;
+    let sessionLoadRequest = 0;
+    let sessionSaveTail: Promise<void> = Promise.resolve();
 
     // 自动滚动控制
     let autoScroll = true;
@@ -1822,6 +1826,8 @@
     });
 
     onDestroy(async () => {
+        sendEpoch++;
+        clearQueuedCodexSendDrafts();
         unsubscribePromptTemplates();
         for (const timer of Object.values(gitSettingSaveTimers)) {
             window.clearTimeout(timer);
@@ -3264,27 +3270,7 @@
 
         await scrollToBottom(true);
 
-        // 如果是第一条用户消息且没有会话ID，立即创建会话
-        // 只有在非重新生成的情况下才执行
-        if (!isRegenerate) {
-            const userMessages = messages.filter(m => m.role === 'user');
-            if (userMessages.length === 1 && !currentSessionId) {
-                const now = Date.now();
-                const newSession: ChatSession = {
-                    id: `session_${now}`,
-                    title: generateSessionTitleFromText(userContent) || generateSessionTitle(),
-                    messages: [...messages],
-                    createdAt: now,
-                    updatedAt: now,
-                };
-                sessions = [newSession, ...sessions];
-                currentSessionId = newSession.id;
-                await saveSessions();
-
-                // 立即执行自动重命名
-                autoRenameSession(userContent);
-            }
-        }
+        if (!isRegenerate) await saveFirstMessage(userContent);
 
         await scrollToBottom(true);
 
@@ -4922,6 +4908,7 @@
     }
 
     async function sendMessageWithCodex(params: {
+        controller: AbortController;
         userContent: string;
         attachments?: MessageAttachment[];
         contextDocs: ContextDocument[];
@@ -5209,9 +5196,8 @@
             scheduleScroll();
         };
 
-        const controller = new AbortController();
-        abortController = controller;
-        activeCodexController = controller;
+        const { controller } = params;
+        if (controller.signal.aborted) return;
         const fs = nodeRequireForSidebar<any>('fs');
         const mcpResolved = resolveSiyuanMcpScriptPath();
         if (!fs.existsSync(mcpResolved.scriptPath)) {
@@ -5740,9 +5726,13 @@
         refreshCurrentNotePageAfterReply();
     }
 
-    function hasComposedPayloadForSend(): boolean {
-        return !!currentInput.trim() || currentAttachments.length > 0;
+    function hasComposedPayloadForSend(input: string, attachments: MessageAttachment[]): boolean {
+        return !!input.trim() || attachments.length > 0;
     }
+
+    // Expose the dependencies to Svelte so the hint updates on typing, pasting and removal.
+    $: hasDraft = hasComposedPayloadForSend(currentInput, currentAttachments);
+    $: willQueue = isLoading || queuedCodexSendDrafts.length > 0;
 
     function cloneAttachment(attachment: MessageAttachment): MessageAttachment {
         return { ...attachment };
@@ -5753,12 +5743,10 @@
     }
 
     function enqueueCurrentDraftForCodex(): boolean {
-        const userContent = currentInput.trim();
-        if (!userContent && currentAttachments.length === 0) return false;
-        const nextIndex = queuedCodexSendDrafts.length + 1;
+        if (!hasComposedPayloadForSend(currentInput, currentAttachments)) return false;
         const draft: QueuedCodexSendDraft = {
             id: `queued_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-            userContent,
+            userContent: currentInput,
             attachments: currentAttachments.map(cloneAttachment),
             contextDocuments: contextDocuments.map(cloneContextDoc),
             queuedAt: Date.now(),
@@ -5768,12 +5756,6 @@
         currentAttachments = [];
         contextDocuments = [];
         hasUnsavedChanges = true;
-        pushMsg(
-            (t('aiSidebar.codex.queue.enqueued') || '已加入发送队列（第 {index} 条）').replace(
-                '{index}',
-                String(nextIndex)
-            )
-        );
         return true;
     }
 
@@ -5786,23 +5768,31 @@
                 (t('aiSidebar.codex.queue.cleared') || '已清空发送队列（{count} 条）').replace(
                     '{count}',
                     String(removedCount)
-                )
+                ),
+                2200
             );
         }
         return removedCount;
     }
 
     function removeQueuedCodexSendDraft(draftId: string) {
-        const beforeCount = queuedCodexSendDrafts.length;
-        if (beforeCount === 0) return;
         queuedCodexSendDrafts = queuedCodexSendDrafts.filter(draft => draft.id !== draftId);
-        if (queuedCodexSendDrafts.length === beforeCount) return;
-        pushMsg(
-            (t('aiSidebar.codex.queue.removed') || '已移除 1 条队列消息（剩余 {count} 条）').replace(
-                '{count}',
-                String(queuedCodexSendDrafts.length)
-            )
-        );
+    }
+
+    async function restoreQueuedCodexSendDraft(draftId: string) {
+        const draft = queuedCodexSendDrafts.find(item => item.id === draftId);
+        if (!draft) return;
+        // Even an attachment-only or reference-only draft belongs to the user.
+        if (currentInput || currentAttachments.length || contextDocuments.length) {
+            pushMsg(t('aiSidebar.codex.queue.editorBusy'), 2800);
+            return;
+        }
+        queuedCodexSendDrafts = queuedCodexSendDrafts.filter(item => item.id !== draftId);
+        currentInput = draft.userContent;
+        currentAttachments = draft.attachments.map(cloneAttachment);
+        contextDocuments = draft.contextDocuments.map(cloneContextDoc);
+        await tick();
+        textareaElement?.focus();
     }
 
     function getQueuedDraftPreview(draft: QueuedCodexSendDraft): string {
@@ -5842,54 +5832,23 @@
         isProcessingQueuedCodexSend = true;
         try {
             while (!isLoading && queuedCodexSendDrafts.length > 0) {
-                const [nextDraft, ...rest] = queuedCodexSendDrafts;
-                queuedCodexSendDrafts = rest;
-                currentInput = nextDraft.userContent;
-                currentAttachments = nextDraft.attachments.map(cloneAttachment);
-                contextDocuments = nextDraft.contextDocuments.map(cloneContextDoc);
-                await tick();
-                await sendMessage();
+                const nextDraft = queuedCodexSendDrafts[0];
+                await sendMessage(nextDraft);
+                // Preflight did not accept this item. Leave it available for retry or editing.
+                if (queuedCodexSendDrafts[0]?.id === nextDraft.id) break;
             }
         } finally {
             isProcessingQueuedCodexSend = false;
         }
     }
 
-    function shouldQueueCurrentDraft(): boolean {
-        return isLoading && hasComposedPayloadForSend();
-    }
-
     function handleSendButtonClick() {
-        if (isLoading) {
-            if (!hasComposedPayloadForSend()) {
-                pushMsg(
-                    t('aiSidebar.codex.queue.emptyHint') ||
-                        '当前任务运行中：先输入新内容再点发送可加入队列；若要停止请点右侧暂停按钮'
-                );
-                return;
-            }
-            void sendMessage();
-            return;
-        }
         void sendMessage();
     }
 
-    // 发送消息
-    async function sendMessage() {
-        if (isLoading) {
-            if (!hasComposedPayloadForSend()) {
-                pushMsg(
-                    t('aiSidebar.codex.queue.emptyHint') ||
-                        '当前任务运行中：先输入新内容再点发送可加入队列；若要停止请点右侧暂停按钮'
-                );
-                return;
-            }
-            enqueueCurrentDraftForCodex();
-            return;
-        }
-
-        if (!hasComposedPayloadForSend()) return;
-
+    async function prepareSend(
+        draft: Pick<QueuedCodexSendDraft, 'userContent' | 'attachments' | 'contextDocuments'>
+    ) {
         let codexEnabled = settings?.codexEnabled === true;
         if (!codexEnabled && typeof plugin?.loadSettings === 'function') {
             try {
@@ -5999,8 +5958,8 @@
         // edit模式：使用 getBlockKramdown 获取 kramdown 格式（包含块ID信息）
         // agent模式：文档块只传递ID，普通块获取kramdown
         const contextDocumentsWithLatestContent: ContextDocument[] = [];
-        if (contextDocuments.length > 0) {
-            for (const doc of contextDocuments) {
+        if (draft.contextDocuments.length > 0) {
+            for (const doc of draft.contextDocuments) {
                 try {
                     let content: string;
 
@@ -6054,28 +6013,68 @@
         }
 
         // 用户消息只保存原始输入（不包含文档内容）
-        const userContent = currentInput.trim();
+        const userContent = draft.userContent.trim();
 
         const userMessage: Message = {
             role: 'user',
             content: userContent,
-            attachments: currentAttachments.length > 0 ? [...currentAttachments] : undefined,
+            attachments: draft.attachments.length > 0 ? [...draft.attachments] : undefined,
             contextDocuments:
                 contextDocumentsWithLatestContent.length > 0
                     ? [...contextDocumentsWithLatestContent]
                     : undefined,
         };
 
+        return { userMessage, userContent, contextDocumentsWithLatestContent, codexEnabled, providerConfig, modelConfig, customBody };
+    }
+
+    async function sendMessage(queuedDraft?: QueuedCodexSendDraft) {
+        if (isPreparingSend) return;
+        if (!queuedDraft && (isLoading || queuedCodexSendDrafts.length)) {
+            if (!hasComposedPayloadForSend(currentInput, currentAttachments)) {
+                pushMsg(t('aiSidebar.codex.queue.emptyHint'));
+                return;
+            }
+            enqueueCurrentDraftForCodex();
+            if (!isLoading) void processQueuedCodexSends();
+            return;
+        }
+        if (isLoading || (!queuedDraft && !hasComposedPayloadForSend(currentInput, currentAttachments))) return;
+
+        // Do not use the editor as the queue's transport. Snapshot before the first await.
+        const draft = queuedDraft ?? {
+            userContent: currentInput,
+            attachments: [...currentAttachments],
+            contextDocuments: [...contextDocuments],
+        };
+        const epoch = sendEpoch;
+        isPreparingSend = true;
+        let prepared;
+        try {
+            prepared = await prepareSend(draft);
+        } finally {
+            isPreparingSend = false;
+        }
+        if (!prepared || epoch !== sendEpoch) return;
+        if (queuedDraft) {
+            // An edit, clear or removal during async context loading cancels this send.
+            if (queuedCodexSendDrafts[0]?.id !== queuedDraft.id) return;
+            queuedCodexSendDrafts = queuedCodexSendDrafts.slice(1);
+        } else {
+            if (currentInput === draft.userContent) currentInput = '';
+            currentAttachments = currentAttachments.filter(item => !draft.attachments.includes(item));
+            contextDocuments = contextDocuments.filter(item => !draft.contextDocuments.includes(item));
+        }
+
+        const { userMessage, userContent, contextDocumentsWithLatestContent, codexEnabled,
+            providerConfig, modelConfig, customBody } = prepared;
         messages = [...messages, userMessage];
-        currentInput = '';
-        currentAttachments = [];
-        contextDocuments = []; // 发送后清空全局上下文
         isLoading = true;
         isAborted = false; // 重置中断标志
         streamingMessage = '';
- streamingThinking = '';
- streamingCodexTimeline = [];
- streamingToolCalls = [];
+        streamingThinking = '';
+        streamingCodexTimeline = [];
+        streamingToolCalls = [];
         streamingSearchCalls = [];
         streamingToolCallsExpanded = false;
         streamingSearchCallsExpanded = false;
@@ -6083,43 +6082,31 @@
         hasUnsavedChanges = true;
         autoScroll = true; // 发送新消息时启用自动滚动
 
-        await scrollToBottom(true);
+        const initializeTurn = async () => {
+            // Capture the first message before any scroll or model callback can be interrupted.
+            await saveFirstMessage(userContent);
+            await scrollToBottom(true);
 
-        // 如果是第一条用户消息且没有会话ID，立即创建会话
-        const userMessages = messages.filter(m => m.role === 'user');
-        if (userMessages.length === 1 && !currentSessionId) {
-            const now = Date.now();
-            const newSession: ChatSession = {
-                id: `session_${now}`,
-                title: generateSessionTitleFromText(userContent) || generateSessionTitle(),
-                messages: [...messages],
-                createdAt: now,
-                updatedAt: now,
-            };
-            sessions = [newSession, ...sessions];
-            currentSessionId = newSession.id;
-            await saveSessions();
-
-            // 立即执行自动重命名
-            autoRenameSession(userContent);
-        }
-
-        await scrollToBottom(true);
-
-        // DeepSeek 思考模式：开启新一轮对话前清理历史消息中的 reasoning_content，保留工具调用链
-        if (chatMode === 'agent' && currentProvider === 'deepseek') {
-            messages = messages.map(msg => {
-                if (msg.role === 'assistant' && msg.reasoning_content) {
-                    const { reasoning_content, ...rest } = msg as any;
-                    return rest as Message;
-                }
-                return msg;
-            });
-        }
+            // DeepSeek 思考模式：开启新一轮对话前清理历史消息中的 reasoning_content，保留工具调用链
+            if (chatMode === 'agent' && currentProvider === 'deepseek') {
+                messages = messages.map(msg => {
+                    if (msg.role === 'assistant' && msg.reasoning_content) {
+                        const { reasoning_content, ...rest } = msg as any;
+                        return rest as Message;
+                    }
+                    return msg;
+                });
+            }
+        };
 
         if (codexEnabled) {
+            const controller = new AbortController();
+            abortController = activeCodexController = controller;
             try {
+                await initializeTurn();
+                if (controller.signal.aborted) return;
                 await sendMessageWithCodex({
+                    controller,
                     userContent,
                     attachments: userMessage.attachments,
                     contextDocs: contextDocumentsWithLatestContent,
@@ -6149,6 +6136,7 @@
             return;
         }
 
+        await initializeTurn();
         const isDeepseekThinkingAgent =
             chatMode === 'agent' &&
             currentProvider === 'deepseek' &&
@@ -7274,6 +7262,13 @@
     }
 
     // 中断消息生成
+    function stopSessionSends() {
+        // Invalidate context reads even before the CLI has started.
+        sendEpoch++;
+        if (isLoading && abortController) abortMessage();
+        else clearQueuedCodexSendDrafts(true);
+    }
+
     function abortMessage() {
         clearQueuedCodexSendDrafts(true);
         if (abortController) {
@@ -7413,10 +7408,6 @@
 
     // 清空对话
     function clearChat() {
-        // 如果消息正在生成，先中断
-        if (isLoading && abortController) {
-            abortMessage();
-        }
 
         // 如果有未选择的多模型响应，先保存它们
         if (isWaitingForAnswerSelection && multiModelResponses.length > 0) {
@@ -7457,11 +7448,11 @@
     }
 
     function doClearChat() {
+        stopSessionSends();
         messages = settings.aiSystemPrompt
             ? [{ role: 'system', content: settings.aiSystemPrompt }]
             : [];
         contextDocuments = [];
-        clearQueuedCodexSendDrafts(false);
         streamingMessage = '';
  streamingThinking = '';
  streamingCodexTimeline = [];
@@ -7485,6 +7476,7 @@
 
     // 处理键盘事件
     function handleKeydown(e: KeyboardEvent) {
+        if (e.isComposing || e.keyCode === 229) return;
         const sendMode = settings.sendMessageShortcut || 'ctrl+enter';
 
         if (sendMode === 'ctrl+enter') {
@@ -9345,15 +9337,17 @@
     async function loadSessions() {
         try {
             const data = await plugin.loadData('chat-sessions.json');
+            if (data && !Array.isArray(data.sessions)) throw new Error('Invalid session index');
             sessions = data?.sessions || [];
 
             // 检查是否需要迁移
             if (!settings.dataTransfer?.sessionData) {
                 await migrateSessions();
             }
+            return true;
         } catch (error) {
             console.error('Load sessions error:', error);
-            sessions = [];
+            return false;
         }
     }
 
@@ -9367,6 +9361,7 @@
             // 目录可能已存在
         }
         let migratedCount = 0;
+        let incomplete = false;
 
         for (let i = 0; i < sessions.length; i++) {
             const session = sessions[i];
@@ -9441,21 +9436,26 @@
                     const path = `/data/storage/petal/siyuan-plugin-copilot/sessions/${session.id}.json`;
                     const content = JSON.stringify({ messages: processedMessages }, null, 2);
                     const blob = new Blob([content], { type: 'application/json' });
-                    await putFile(path, false, blob);
+                    if ((await putFile(path, false, blob)) == null) {
+                        throw new Error('Could not write session body');
+                    }
 
                     // 更新 metadata
                     session.messageCount = session.messages.filter(m => m.role !== 'system').length;
                     delete session.messages;
                     migratedCount++;
                 } catch (e) {
+                    incomplete = true;
                     console.error(`Failed to migrate session ${session.id}:`, e);
                 }
             }
         }
 
-        if (migratedCount > 0) {
-            await saveSessions();
-            console.log(`Successfully migrated ${migratedCount} sessions.`);
+        if (migratedCount && !(await saveSessions())) return;
+        if (incomplete) {
+            // Keep failed inline messages available and retry on the next load.
+            pushErrMsg(t('aiSidebar.errors.migrationIncomplete'));
+            return;
         }
 
         // 更新配置中的迁移标志
@@ -9469,21 +9469,17 @@
 
     async function saveSessions() {
         try {
-            // 只保存 metadata 到 chat-sessions.json
-            const metadata = sessions.map(s => {
-                // eslint-disable-next-line @typescript-eslint/no-unused-vars
-                const { messages, ...rest } = s;
-                return {
-                    ...rest,
-                    messageCount:
-                        s.messageCount ||
-                        (messages ? messages.filter(m => m.role !== 'system').length : 0),
-                };
-            });
+            // Inline messages only remain on legacy entries without a confirmed body file.
+            const metadata = sessions.map(s => ({
+                ...s,
+                messageCount: s.messages?.filter(m => m.role !== 'system').length ?? s.messageCount ?? 0,
+            }));
             await plugin.saveData('chat-sessions.json', { sessions: metadata });
+            return true;
         } catch (error) {
             console.error('Save sessions error:', error);
             pushErrMsg(t('aiSidebar.errors.saveSessionFailed'));
+            return false;
         }
     }
 
@@ -9509,119 +9505,83 @@
         return t('aiSidebar.session.new');
     }
 
-    async function saveCurrentSession(silent: boolean = false) {
-        if (messages.filter(m => m.role !== 'system').length === 0) {
-            if (!silent) {
-                pushErrMsg(t('aiSidebar.errors.emptySession'));
-            }
-            return;
+    async function saveFirstMessage(content: string) {
+        if (currentSessionId || messages.filter(m => m.role === 'user').length !== 1) return;
+        const epoch = sendEpoch;
+        const saved = await saveCurrentSession(true, generateSessionTitleFromText(content));
+        if (saved && epoch === sendEpoch && !isAborted) void autoRenameSession(content);
+    }
+
+    async function saveCurrentSession(silent = false, initialTitle = ''): Promise<boolean> {
+        const snapshot = messages;
+        const messageCount = snapshot.filter(m => m.role !== 'system').length;
+        if (!messageCount) {
+            if (!silent) pushErrMsg(t('aiSidebar.errors.emptySession'));
+            return false;
         }
 
         const now = Date.now();
-
-        // 【修复】在保存前重新加载最新的会话列表，避免多页签覆盖问题
-        await loadSessions();
-
-        if (currentSessionId) {
-            // 更新现有会话
-            const session = sessions.find(s => s.id === currentSessionId);
-            if (session) {
-                session.updatedAt = now;
-                session.messageCount = messages.filter(m => m.role !== 'system').length;
-
-                // 1. 保存 metadata 列表
-                await saveSessions();
-
-                // 2. 将消息中的 Blob URL 转换为 path 以便永久存储
-                const messagesToSave = messages.map(msg => ({
-                    ...msg,
-                    attachments: msg.attachments?.map(att => ({
-                        ...att,
-                        data: att.path ? '' : att.data, // 如果有 path，清空 data
-                    })),
-                    generatedImages: msg.generatedImages?.map(img => ({
-                        ...img,
-                        data: '', // 不再这里存 base64
-                    })),
-                }));
-
-                // 3. 保存完整内容到独立文件
-                const sessionPath = `/data/storage/petal/siyuan-plugin-copilot/sessions/${currentSessionId}.json`;
-                const sessionContent = JSON.stringify({ messages: messagesToSave }, null, 2);
-                const sessionBlob = new Blob([sessionContent], { type: 'application/json' });
-                await putFile(sessionPath, false, sessionBlob);
-            } else {
-                // 如果会话不存在，创建为新会话
-                const userContent = messages.find(m => m.role === 'user')?.content || '';
-                const newSession: ChatSession = {
-                    id: currentSessionId,
-                    title:
-                        typeof userContent === 'string'
-                            ? generateSessionTitleFromText(userContent) || generateSessionTitle()
-                            : generateSessionTitle(),
-                    messageCount: messages.filter(m => m.role !== 'system').length,
-                    createdAt: now,
-                    updatedAt: now,
-                };
-                sessions = [newSession, ...sessions];
-                await saveSessions();
-
-                // 保存完整内容
-                const messagesToSave = messages.map(msg => ({
+        const id = currentSessionId || `session_${now}`;
+        currentSessionId = id;
+        const title = initialTitle || generateSessionTitle();
+        const persist = async () => {
+            try {
+                // Read other tabs' updates and finish pending legacy migrations before this write.
+                if (!(await loadSessions())) throw new Error('Session index unavailable');
+                // Finish the body before making a new entry visible in the history index.
+                const stored = snapshot.map(msg => ({
                     ...msg,
                     attachments: msg.attachments?.map(att => ({
                         ...att,
                         data: att.path ? '' : att.data,
                     })),
-                    generatedImages: msg.generatedImages?.map(img => ({
-                        ...img,
-                        data: '',
-                    })),
+                    generatedImages: msg.generatedImages?.map(img => ({ ...img, data: '' })),
                 }));
-                const sessionPath = `/data/storage/petal/siyuan-plugin-copilot/sessions/${currentSessionId}.json`;
-                const sessionContent = JSON.stringify({ messages: messagesToSave }, null, 2);
-                const sessionBlob = new Blob([sessionContent], { type: 'application/json' });
-                await putFile(sessionPath, false, sessionBlob);
+                const path = `/data/storage/petal/siyuan-plugin-copilot/sessions/${id}.json`;
+                const file = new Blob([JSON.stringify({ messages: stored }, null, 2)], {
+                    type: 'application/json',
+                });
+                if ((await putFile(path, false, file)) == null) throw new Error('Session write failed');
+
+                const existing = sessions.find(item => item.id === id);
+                if (existing) {
+                    delete existing.messages;
+                    existing.updatedAt = now;
+                    existing.messageCount = messageCount;
+                } else {
+                    sessions = [{ id, title, messageCount, createdAt: now, updatedAt: now }, ...sessions];
+                }
+                if (!(await saveSessions())) return false;
+                if (currentSessionId === id && messages === snapshot) hasUnsavedChanges = false;
+                if (!silent) pushMsg(t('aiSidebar.success.saveSessionSuccess'));
+                return true;
+            } catch (error) {
+                console.error('Save session content error:', error);
+                pushErrMsg(t('aiSidebar.errors.saveSessionFailed'));
+                return false;
             }
-        } else {
-            // 创建新会话
-            const userContent = messages.find(m => m.role === 'user')?.content || '';
-            const newSession: ChatSession = {
-                id: `session_${now}`,
-                title:
-                    typeof userContent === 'string'
-                        ? generateSessionTitleFromText(userContent) || generateSessionTitle()
-                        : generateSessionTitle(),
-                messageCount: messages.filter(m => m.role !== 'system').length,
-                createdAt: now,
-                updatedAt: now,
-            };
-            sessions = [newSession, ...sessions];
-            currentSessionId = newSession.id;
-            await saveSessions();
+        };
 
-            // 保存完整内容
-            const messagesToSave = messages.map(msg => ({
-                ...msg,
-                attachments: msg.attachments?.map(att => ({
-                    ...att,
-                    data: att.path ? '' : att.data,
-                })),
-                generatedImages: msg.generatedImages?.map(img => ({
-                    ...img,
-                    data: '',
-                })),
-            }));
-            const sessionPath = `/data/storage/petal/siyuan-plugin-copilot/sessions/${newSession.id}.json`;
-            const sessionContent = JSON.stringify({ messages: messagesToSave }, null, 2);
-            const sessionBlob = new Blob([sessionContent], { type: 'application/json' });
-            await putFile(sessionPath, false, sessionBlob);
-        }
-        hasUnsavedChanges = false;
+        // A slow save of the first prompt must not overwrite a later reply or a retry.
+        const result = sessionSaveTail.then(persist);
+        sessionSaveTail = result.then(() => {}, () => {});
+        return result;
+    }
 
-        if (!silent) {
-            pushMsg(t('aiSidebar.success.saveSessionSuccess'));
+    async function readSessionMessages(session: ChatSession): Promise<Message[]> {
+        if (session.messages?.length) return session.messages;
+        const path = `/data/storage/petal/siyuan-plugin-copilot/sessions/${session.id}.json`;
+        const blob = await getFileBlob(path);
+        if (!blob) throw new Error('Session file not found');
+        const data = JSON.parse(await blob.text());
+        if (
+            !Array.isArray(data?.messages) ||
+            (!data.messages.length && session.messageCount) ||
+            data.messages.some((message: Message) => !message || typeof message.role !== 'string')
+        ) {
+            throw new Error('Invalid session file');
         }
+        return data.messages;
     }
 
     async function loadSessionMessagesForExport(sessionId: string): Promise<Message[]> {
@@ -9630,19 +9590,8 @@
         }
 
         const sessionMetadata = sessions.find(s => s.id === sessionId);
-        if (sessionMetadata?.messages && sessionMetadata.messages.length > 0) {
-            return sessionMetadata.messages;
-        }
-
         try {
-            const path = `/data/storage/petal/siyuan-plugin-copilot/sessions/${sessionId}.json`;
-            const blob = await getFileBlob(path);
-            if (!blob) {
-                return [];
-            }
-            const text = await blob.text();
-            const sessionData = JSON.parse(text);
-            return Array.isArray(sessionData?.messages) ? sessionData.messages : [];
+            return sessionMetadata ? await readSessionMessages(sessionMetadata) : [];
         } catch (error) {
             console.error('Failed to load session messages for export:', error);
             return [];
@@ -9650,10 +9599,24 @@
     }
 
     async function loadSession(sessionId: string) {
-        // 如果消息正在生成，先中断
-        if (isLoading && abortController) {
-            abortMessage();
+        if (sessionId === currentSessionId && (isLoading || hasUnsavedChanges)) return;
+        const session = sessions.find(item => item.id === sessionId);
+        if (!session) return;
+        const request = ++sessionLoadRequest;
+        const epoch = sendEpoch;
+        let loadedMessages: Message[];
+        try {
+            loadedMessages = await readSessionMessages(session);
+        } catch (error) {
+            if (request === sessionLoadRequest && epoch === sendEpoch) {
+                console.error('Failed to load session content:', error);
+                pushErrMsg(t('aiSidebar.errors.sessionUnavailable'));
+            }
+            return;
         }
+        // A broken result must never cancel the active turn or discard its pending drafts.
+        if (request !== sessionLoadRequest || epoch !== sendEpoch) return;
+        stopSessionSends();
 
         // 如果有未选择的多模型响应，先保存它们
         if (isWaitingForAnswerSelection && multiModelResponses.length > 0) {
@@ -9685,31 +9648,20 @@
                 t('aiSidebar.confirm.switchSession.title'),
                 t('aiSidebar.confirm.switchSession.message'),
                 async () => {
-                    await saveCurrentSession();
-                    await doLoadSession(sessionId);
+                    if (await saveCurrentSession()) await doLoadSession(sessionId, loadedMessages);
                 },
                 async () => {
-                    await doLoadSession(sessionId);
+                    await doLoadSession(sessionId, loadedMessages);
                 }
             );
         } else {
-            await doLoadSession(sessionId);
+            await doLoadSession(sessionId, loadedMessages);
         }
     }
 
-    async function doLoadSession(sessionId: string) {
-        const sessionMetadata = sessions.find(s => s.id === sessionId);
-        if (sessionMetadata) {
+    async function doLoadSession(sessionId: string, loadedMessages: Message[]) {
+        if (sessions.some(s => s.id === sessionId)) {
             try {
-                // 加载完整内容 (使用 getFileBlob 因为 saveData 路径不一致，或者由于前缀问题)
-                // 或者继续使用 loadData 但它是相对的。
-                // 如果我们用 putFile 存了，我们也应该用对应的 read 方式。
-                const path = `/data/storage/petal/siyuan-plugin-copilot/sessions/${sessionId}.json`;
-                const blob = await getFileBlob(path);
-                if (!blob) throw new Error('File not found');
-                const text = await blob.text();
-                const sessionData = JSON.parse(text);
-                const loadedMessages = sessionData?.messages || [];
                 let sessionModified = false; // 标记会话是否被修改（需要重新保存）
 
                 // 还原图片数据 (从 path 还原为 blob url) 和文本附件数据
@@ -9951,16 +9903,13 @@
                 await scrollToTop();
             } catch (e) {
                 console.error('Failed to load session content:', e);
-                pushErrMsg('加载会话失败');
+                pushErrMsg(t('aiSidebar.errors.sessionUnavailable'));
             }
         }
     }
 
     async function newSession() {
-        // 如果消息正在生成，先中断
-        if (isLoading && abortController) {
-            abortMessage();
-        }
+        stopSessionSends();
 
         // 如果有未选择的多模型响应，保存它们
         if (isWaitingForAnswerSelection && multiModelResponses.length > 0) {
@@ -9989,7 +9938,7 @@
 
         // 如果有未保存的更改，自动保存当前会话
         if (hasUnsavedChanges && messages.filter(m => m.role !== 'system').length > 0) {
-            await saveCurrentSession();
+            if (!(await saveCurrentSession())) return;
         }
         doNewSession();
     }
@@ -10015,9 +9964,13 @@
             t('aiSidebar.confirm.deleteSession.message'),
             async () => {
                 // 【修复】删除前重新加载最新的会话列表，避免多页签覆盖问题
-                await loadSessions();
+                await sessionSaveTail;
+                if (!(await loadSessions())) {
+                    pushErrMsg(t('aiSidebar.errors.sessionUnavailable'));
+                    return;
+                }
                 sessions = sessions.filter(s => s.id !== sessionId);
-                await saveSessions();
+                if (!(await saveSessions())) return;
 
                 // 删除独立会话文件 (SiYuan removeFile 路径相对于 workspace root)
                 try {
@@ -10029,6 +9982,7 @@
                 }
 
                 if (currentSessionId === sessionId) {
+                    stopSessionSends();
                     doNewSession();
                 }
             }
@@ -10043,15 +9997,19 @@
 
         const count = sessionIds.length;
         confirm(
-            '批量删除会话',
-            `确定要删除选中的 ${count} 个会话吗？此操作不可恢复。`,
+            t('aiSidebar.session.deleteSelected'),
+            t('aiSidebar.session.confirmBatchDelete', { count: String(count) }),
             async () => {
                 // 【修复】删除前重新加载最新的会话列表，避免多页签覆盖问题
-                await loadSessions();
+                await sessionSaveTail;
+                if (!(await loadSessions())) {
+                    pushErrMsg(t('aiSidebar.errors.sessionUnavailable'));
+                    return;
+                }
 
                 // 过滤掉要删除的会话
                 sessions = sessions.filter(s => !sessionIds.includes(s.id));
-                await saveSessions();
+                if (!(await saveSessions())) return;
 
                 // 批量删除独立会话文件
                 for (const id of sessionIds) {
@@ -10066,6 +10024,7 @@
 
                 // 如果当前会话被删除，创建新会话
                 if (sessionIds.includes(currentSessionId)) {
+                    stopSessionSends();
                     doNewSession();
                 }
 
@@ -10077,7 +10036,10 @@
     // 处理会话更新（如钉住状态变化）
     async function handleSessionUpdate(updatedSessions: ChatSession[]) {
         // 【修复】更新前重新加载最新的会话列表，避免多页签覆盖问题
-        await loadSessions();
+        if (!(await loadSessions())) {
+            pushErrMsg(t('aiSidebar.errors.sessionUnavailable'));
+            return;
+        }
 
         // 找到被更新的会话，只更新这些会话的数据
         for (const updatedSession of updatedSessions) {
@@ -12363,9 +12325,9 @@
         isLoading = true;
         isAborted = false; // 重置中断标志
         streamingMessage = '';
- streamingThinking = '';
- streamingCodexTimeline = [];
- streamingToolCalls = [];
+        streamingThinking = '';
+        streamingCodexTimeline = [];
+        streamingToolCalls = [];
         streamingSearchCalls = [];
         isThinkingPhase = false;
         autoScroll = true; // 重新生成时启用自动滚动
@@ -16090,26 +16052,11 @@
                 <button
                     class="ai-sidebar__send-btn"
                     on:click={handleSendButtonClick}
-                    disabled={
-                        (!isLoading && !currentInput.trim() && currentAttachments.length === 0) ||
-                        (isLoading && !hasComposedPayloadForSend())
-                    }
-                    title={shouldQueueCurrentDraft()
-                        ? t('aiSidebar.actions.queue')
-                        : isLoading
-                          ? t('aiSidebar.actions.queue')
-                          : t('aiSidebar.actions.send')}
-                    aria-label={shouldQueueCurrentDraft()
-                        ? t('aiSidebar.actions.queue')
-                        : isLoading
-                          ? t('aiSidebar.actions.queue')
-                          : t('aiSidebar.actions.send')}
+                    disabled={isPreparingSend || !hasDraft}
+                    title={willQueue ? t('aiSidebar.actions.queue') : t('aiSidebar.actions.send')}
+                    aria-label={willQueue ? t('aiSidebar.actions.queue') : t('aiSidebar.actions.send')}
                 >
-                    {#if shouldQueueCurrentDraft()}
-                        <svg class="b3-button__icon">
-                            <use xlink:href="#iconAdd"></use>
-                        </svg>
-                    {:else if isLoading}
+                    {#if willQueue}
                         <svg class="b3-button__icon">
                             <use xlink:href="#iconAdd"></use>
                         </svg>
@@ -16125,21 +16072,17 @@
         {#if isLoading}
             <div class="ai-sidebar__queue-hint" role="status" aria-live="polite">
                 <span>
-                    {#if shouldQueueCurrentDraft()}
-                        {t('aiSidebar.codex.queue.readyHint') ||
-                            '检测到新草稿：点击发送将加入队列（不会中断当前任务）'}
+                    {#if hasDraft}
+                        {t('aiSidebar.codex.queue.readyHint')}
                     {:else}
-                        {t('aiSidebar.codex.queue.emptyHint') ||
-                            '当前任务运行中：先输入新内容再点发送可加入队列；若要停止请点右侧暂停按钮'}
+                        {t('aiSidebar.codex.queue.emptyHint')}
                     {/if}
                 </span>
                 <button
                     class="b3-button b3-button--text ai-sidebar__queue-stop-btn"
                     on:click={abortMessage}
-                    title={t('aiSidebar.actions.stop')}
-                    aria-label={t('aiSidebar.actions.stop')}
                 >
-                    <svg class="b3-button__icon"><use xlink:href="#iconPause"></use></svg>
+                    {queuedCodexSendDrafts.length ? t('aiSidebar.codex.queue.stopAndClear') : t('aiSidebar.actions.stop')}
                 </button>
             </div>
         {/if}
@@ -16160,6 +16103,13 @@
                             String(queuedCodexSendDrafts.length)
                         )}
                     </span>
+                    {#if !isLoading && !isProcessingQueuedCodexSend}
+                        <button
+                            class="b3-button b3-button--text ai-sidebar__queue-retry-btn"
+                            disabled={isPreparingSend}
+                            on:click={() => processQueuedCodexSends()}
+                        >{t('aiSidebar.codex.queue.retry')}</button>
+                    {/if}
                     <button
                         class="b3-button b3-button--text ai-sidebar__queue-clear-btn"
                         on:click={() => clearQueuedCodexSendDrafts(true)}
@@ -16183,6 +16133,13 @@
                                     <span class="ai-sidebar__queue-item-meta">{queueMeta}</span>
                                 {/if}
                             </div>
+                            <button
+                                class="b3-button b3-button--text ai-sidebar__queue-edit-btn"
+                                on:click={() => restoreQueuedCodexSendDraft(draft.id)}
+                                title={currentInput || currentAttachments.length || contextDocuments.length
+                                    ? t('aiSidebar.codex.queue.editorBusy')
+                                    : t('aiSidebar.codex.queue.edit')}
+                            >{t('aiSidebar.codex.queue.edit')}</button>
                             <button
                                 class="b3-button b3-button--text ai-sidebar__queue-remove-btn"
                                 on:click={() => removeQueuedCodexSendDraft(draft.id)}
@@ -18566,7 +18523,7 @@
         font-size: 12px;
         line-height: 1.4;
         border-radius: 6px;
-        color: var(--b3-theme-on-surface-light);
+        color: var(--b3-theme-on-surface);
         background: var(--b3-theme-surface-lighter);
         border: 1px dashed var(--b3-border-color);
         display: flex;
@@ -18577,15 +18534,13 @@
 
     .ai-sidebar__queue-stop-btn {
         flex-shrink: 0;
+        font-size: 12px;
+        white-space: nowrap;
+        color: var(--b3-theme-error);
         height: 22px;
         min-height: 22px;
         padding: 0 6px;
         border-radius: 6px;
-    }
-
-    .ai-sidebar__queue-stop-btn .b3-button__icon {
-        width: 14px;
-        height: 14px;
     }
 
     .ai-sidebar__queue-panel {
@@ -18601,6 +18556,7 @@
 
     .ai-sidebar__queue-panel-header {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
@@ -18675,6 +18631,14 @@
     .ai-sidebar__queue-item-meta {
         color: var(--b3-theme-on-surface-light);
         font-size: 11px;
+    }
+
+    .ai-sidebar__queue-edit-btn,
+    .ai-sidebar__queue-retry-btn {
+        flex-shrink: 0;
+        padding: 2px 5px;
+        font-size: 12px;
+        margin-left: auto;
     }
 
     .ai-sidebar__queue-remove-btn {

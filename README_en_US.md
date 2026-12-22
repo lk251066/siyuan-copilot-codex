@@ -13,7 +13,7 @@ The development build reads both profile tables and top-level `profiles.fast.mod
 
 ## Overview
 
-- Current version: `v1.6.38` (2026-12-21, source build)
+- Current version: `v1.6.39` (2026-12-22, source build)
 - Codex CLI only (`ask` / `agent`)
 - Model list is loaded from local config: `CODEX_HOME/config.toml` (fallback: `~/.codex/config.toml`)
 - Keeps practical features: sessions, context references, attachments, MCP tool self-check
@@ -21,6 +21,9 @@ The development build reads both profile tables and top-level `profiles.fast.mod
 
 ## Core Features
 
+- **Session history** Search local titles and session IDs with one or more terms. Press Enter to open the first match or Esc to clear the query, then close the list. Select all applies to visible results. Changing the query clears the selection.
+- **Saving sessions** The first prompt is saved before the model runs, so you can reopen a cancelled chat. A failed migration keeps the original messages and retries on the next load. Check workspace sync or backups for older entries that already lack a body.
+- **Send queue** Write your next message while waiting for a reply. Use Edit to take back a queued message once the composer is empty. If a preflight check fails, correct the settings and retry. Stopping the task or switching sessions clears pending items.
 - **Chat + context**: switch mode/model/reasoning effort; right-click “Send to Codex” for fast context injection
 - **Git Sync panel**: integrated `status / init / add / commit / pull / push`
 - **Sync scope**: choose notes-only (`.sy + assets`) or whole repository

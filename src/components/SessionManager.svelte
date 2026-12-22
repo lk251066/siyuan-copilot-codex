@@ -1,7 +1,8 @@
 <script lang="ts">
-    import { createEventDispatcher, tick } from 'svelte';
+    import { createEventDispatcher, onDestroy, tick } from 'svelte';
     import { pushMsg } from '../api';
     import { t } from '../utils/i18n';
+    import { filterSessions, selectedVisibleIds, sortSessions } from '../utils/session-filter';
 
     export let sessions: ChatSession[] = [];
     export let currentSessionId: string = '';
@@ -13,8 +14,11 @@
     // 下拉菜单位置
     let dropdownTop = 0;
     let dropdownLeft = 0;
+    let managerElement: HTMLDivElement;
     let buttonElement: HTMLButtonElement;
     let dropdownElement: HTMLDivElement;
+    let searchElement: HTMLInputElement;
+    let searchText = '';
 
     interface ChatSession {
         id: string;
@@ -88,60 +92,74 @@
         isOpen = false;
     }
 
-    // 切换多选模式
-    function toggleMultiSelectMode() {
-        isMultiSelectMode = !isMultiSelectMode;
-        if (!isMultiSelectMode) {
-            // 退出多选模式时清空选中项
-            selectedSessionIds.clear();
-            selectedSessionIds = selectedSessionIds;
+    $: sortedSessions = sortSessions(sessions);
+    $: visibleSessions = filterSessions(sortedSessions, searchText);
+    $: visibleSelection = selectedVisibleIds(visibleSessions, selectedSessionIds);
+    $: isAllSelected = visibleSessions.length > 0 && visibleSelection.length === visibleSessions.length;
+
+    function setSearch(text: string) {
+        searchText = text;
+        selectedSessionIds = new Set();
+        if (dropdownElement) dropdownElement.querySelector('.session-manager__list')?.scrollTo(0, 0);
+    }
+
+    function clearSearch() {
+        setSearch('');
+        searchElement?.focus();
+    }
+
+    function handleSearchKey(event: KeyboardEvent) {
+        if (event.isComposing || event.keyCode === 229 || event.key !== 'Enter') return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!isMultiSelectMode && searchText.trim() && visibleSessions.length) {
+            loadSession(visibleSessions[0].id);
         }
     }
 
-    // 切换会话选中状态
+    function handleEscape(event: KeyboardEvent) {
+        if (!isOpen || event.defaultPrevented || event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+        if (isRenameDialogOpen) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (contextMenuVisible) {
+            closeContextMenu();
+        } else if (searchText) {
+            clearSearch();
+        } else {
+            isOpen = false;
+            buttonElement?.focus();
+        }
+    }
+
+    function toggleMultiSelectMode() {
+        isMultiSelectMode = !isMultiSelectMode;
+        selectedSessionIds = new Set();
+    }
+
     function toggleSessionSelection(sessionId: string) {
         if (selectedSessionIds.has(sessionId)) {
             selectedSessionIds.delete(sessionId);
         } else {
             selectedSessionIds.add(sessionId);
         }
-        selectedSessionIds = selectedSessionIds; // 触发响应式更新
-    }
-
-    // 全选/取消全选
-    function toggleSelectAll() {
-        if (selectedSessionIds.size === sortedSessions.length) {
-            // 当前全选，则取消全选
-            selectedSessionIds.clear();
-        } else {
-            // 未全选，则全选
-            selectedSessionIds = new Set(sortedSessions.map(s => s.id));
-        }
-        selectedSessionIds = selectedSessionIds; // 触发响应式更新
-    }
-
-    // 批量删除选中的会话
-    function batchDeleteSessions() {
-        if (selectedSessionIds.size === 0) {
-            pushMsg('请先选择要删除的会话');
-            return;
-        }
-
-        dispatch('batchDelete', { sessionIds: Array.from(selectedSessionIds) });
-
-        // 删除后退出多选模式
-        isMultiSelectMode = false;
-        selectedSessionIds.clear();
         selectedSessionIds = selectedSessionIds;
     }
 
-    // 是否全选
-    $: isAllSelected =
-        sortedSessions.length > 0 && selectedSessionIds.size === sortedSessions.length;
+    function toggleSelectAll() {
+        selectedSessionIds = new Set(isAllSelected ? [] : visibleSessions.map(s => s.id));
+    }
+
+    function batchDeleteSessions() {
+        // A refresh or rename may have hidden a previously selected item.
+        if (!visibleSelection.length) return;
+        dispatch('batchDelete', { sessionIds: visibleSelection });
+        toggleMultiSelectMode();
+    }
 
     function closeOnOutsideClick(event: MouseEvent) {
-        const target = event.target as HTMLElement;
-        if (!target.closest('.session-manager')) {
+        // Controls like the clear button may be removed before the event reaches document.
+        if (!event.composedPath().includes(managerElement)) {
             isOpen = false;
         }
     }
@@ -151,6 +169,8 @@
         if (!buttonElement || !isOpen) return;
 
         await tick();
+        if (!buttonElement || !dropdownElement || !isOpen) return;
+        searchElement?.focus();
 
         const rect = buttonElement.getBoundingClientRect();
         const dropdownWidth = dropdownElement?.offsetWidth || 320;
@@ -186,18 +206,21 @@
         // 打开时触发刷新事件，重新加载最新的会话列表
         dispatch('refresh');
         updateDropdownPosition();
-        setTimeout(() => {
-            document.addEventListener('click', closeOnOutsideClick);
-        }, 0);
+        document.addEventListener('click', closeOnOutsideClick);
+        document.addEventListener('keydown', handleEscape, true);
     } else {
+        searchText = '';
+        isMultiSelectMode = false;
+        selectedSessionIds = new Set();
+        closeContextMenu();
         document.removeEventListener('click', closeOnOutsideClick);
+        document.removeEventListener('keydown', handleEscape, true);
     }
 
-    // 按钉住状态和更新时间排序（钉住的在前，然后按时间降序）
-    $: sortedSessions = [...sessions].sort((a, b) => {
-        if (a.pinned && !b.pinned) return -1;
-        if (!a.pinned && b.pinned) return 1;
-        return b.updatedAt - a.updatedAt;
+    onDestroy(() => {
+        document.removeEventListener('click', closeOnOutsideClick);
+        document.removeEventListener('keydown', handleEscape, true);
+        document.removeEventListener('click', handleGlobalClick);
     });
 
     // 显示右键菜单
@@ -314,9 +337,7 @@
 
     // 监听全局点击事件
     $: if (contextMenuVisible) {
-        setTimeout(() => {
-            document.addEventListener('click', handleGlobalClick);
-        }, 0);
+        document.addEventListener('click', handleGlobalClick);
     } else {
         document.removeEventListener('click', handleGlobalClick);
     }
@@ -362,12 +383,14 @@
     }
 </script>
 
-<div class="session-manager">
+<div bind:this={managerElement} class="session-manager">
     <button
         bind:this={buttonElement}
         class="session-manager__button b3-button b3-button--text"
         on:click|stopPropagation={() => (isOpen = !isOpen)}
         title={t('aiSidebar.session.title')}
+        aria-label={t('aiSidebar.session.title')}
+        aria-expanded={isOpen}
     >
         <svg class="b3-button__icon"><use xlink:href="#iconHistory"></use></svg>
     </button>
@@ -386,7 +409,8 @@
                         <button
                             class="b3-button b3-button--text"
                             on:click={toggleSelectAll}
-                            title={isAllSelected ? '取消全选' : '全选'}
+                            disabled={!visibleSessions.length}
+                            title={isAllSelected ? t('aiSidebar.session.deselect') : t('aiSidebar.session.selectVisible')}
                         >
                             <svg class="b3-button__icon">
                                 <use
@@ -397,18 +421,18 @@
                         <button
                             class="b3-button b3-button--error"
                             on:click={batchDeleteSessions}
-                            disabled={selectedSessionIds.size === 0}
-                            title="删除选中 ({selectedSessionIds.size})"
+                            disabled={!visibleSelection.length}
+                            title={t('aiSidebar.session.deleteSelected')}
                         >
                             <svg class="b3-button__icon">
                                 <use xlink:href="#iconTrashcan"></use>
                             </svg>
-                            <span>删除 ({selectedSessionIds.size})</span>
+                            <span>{t('aiSidebar.session.delete')} ({visibleSelection.length})</span>
                         </button>
                         <button
                             class="b3-button b3-button--text"
                             on:click={toggleMultiSelectMode}
-                            title="退出多选"
+                            title={t('aiSidebar.session.exitSelection')}
                         >
                             <svg class="b3-button__icon">
                                 <use xlink:href="#iconClose"></use>
@@ -419,7 +443,7 @@
                         <button
                             class="b3-button b3-button--text"
                             on:click|stopPropagation={toggleMultiSelectMode}
-                            title="多选删除"
+                            title={t('aiSidebar.session.deleteSelected')}
                         >
                             <svg class="b3-button__icon">
                                 <use xlink:href="#iconList"></use>
@@ -433,11 +457,35 @@
                 </div>
             </div>
 
+            <div class="session-manager__search">
+                <input
+                    bind:this={searchElement}
+                    class="b3-text-field"
+                    value={searchText}
+                    placeholder={t('aiSidebar.session.search')}
+                    aria-label={t('aiSidebar.session.search')}
+                    on:input={event => setSearch(event.currentTarget.value)}
+                    on:keydown={handleSearchKey}
+                />
+                {#if searchText}
+                    <button
+                        class="b3-button b3-button--text"
+                        title={t('aiSidebar.session.clearSearch')}
+                        aria-label={t('aiSidebar.session.clearSearch')}
+                        on:click={clearSearch}
+                    >
+                        <svg class="b3-button__icon"><use xlink:href="#iconClose"></use></svg>
+                    </button>
+                {/if}
+                <span aria-live="polite">{visibleSessions.length} / {sessions.length}</span>
+            </div>
             <div class="session-manager__list">
-                {#if sortedSessions.length === 0}
-                    <div class="session-manager__empty">{t('aiSidebar.session.empty')}</div>
+                {#if visibleSessions.length === 0}
+                    <div class="session-manager__empty">
+                        {sessions.length ? t('aiSidebar.session.noResults') : t('aiSidebar.session.empty')}
+                    </div>
                 {:else}
-                    {#each sortedSessions as session}
+                    {#each visibleSessions as session (session.id)}
                         <div
                             class="session-item"
                             class:session-item--active={session.id === currentSessionId}
@@ -447,7 +495,13 @@
                             tabindex="0"
                             on:click={() => loadSession(session.id)}
                             on:contextmenu={e => showContextMenu(e, session)}
-                            on:keydown={() => {}}
+                            on:keydown={event => {
+                                if (event.target !== event.currentTarget) return;
+                                if (event.key === 'Enter' || event.key === ' ') {
+                                    event.preventDefault();
+                                    loadSession(session.id);
+                                }
+                            }}
                         >
                             {#if isMultiSelectMode}
                                 <!-- 多选模式下显示复选框 -->
@@ -600,7 +654,8 @@
         border: 1px solid var(--b3-border-color);
         border-radius: 8px;
         box-shadow: var(--b3-dialog-shadow);
-        width: 320px;
+        width: min(360px, calc(100vw - 16px));
+        box-sizing: border-box;
         max-height: 60vh;
         display: flex;
         flex-direction: column;
@@ -635,6 +690,30 @@
                 opacity: 0.5;
                 cursor: not-allowed;
             }
+        }
+    }
+
+    .session-manager__search {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 10px 12px 2px;
+
+        input {
+            flex: 1;
+            min-width: 0;
+        }
+
+        button {
+            padding: 4px;
+            min-width: 24px;
+        }
+
+        span {
+            font-size: 12px;
+            white-space: nowrap;
+            color: var(--b3-theme-on-surface-light);
+            font-variant-numeric: tabular-nums;
         }
     }
 
